@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <dimen name="content_max_width">600dp</dimen>
     <dimen name="screen_padding">16dp</dimen>
     <dimen name="card_padding">16dp</dimen>
     <dimen name="icon_button_size">48dp</dimen>

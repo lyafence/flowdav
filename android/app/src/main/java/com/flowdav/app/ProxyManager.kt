@@ -1,6 +1,8 @@
 package com.flowdav.app
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
 import android.util.Log
 import androidx.core.content.edit
@@ -9,6 +11,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.flowdav.app.flowdavmobile.Flowdavmobile
+import java.util.TimeZone
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -29,11 +32,20 @@ class ProxyManager(private val appContext: Context, private val configReader: Co
 
     private var startJob: Job? = null
     private var reconnectAttempts = 0
+    private var testJob: Job? = null
+    private var lastProbe: ProbeParams? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    init {
+        registerNetworkWatch()
+    }
 
     // In-memory only: a Bundle survives process death and is not encrypted.
     private var manualDraft: ManualFields? = null
 
     data class ManualFields(val url: String, val login: String, val token: String, val encKey: String, val hmacKey: String)
+
+    private data class ProbeParams(val host: String, val port: Int, val user: String?, val pass: String?)
 
     fun saveDraft(fields: ManualFields?) {
         manualDraft = fields
@@ -73,13 +85,18 @@ class ProxyManager(private val appContext: Context, private val configReader: Co
                 running = false,
                 sessions = 0,
                 logs = "",
-                webdavUrl = "",
                 error = ProxyState.ErrorKind.NONE
             )
 
             val errorKind: ProxyState.ErrorKind = try {
                 withContext(Dispatchers.IO) {
                     try {
+                        // Go has no system timezone on Android; tell the log
+                        // buffer the device offset so Diagnostics matches the
+                        // phone clock instead of showing UTC.
+                        Flowdavmobile.setTimezoneOffset(
+                            (TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60_000).toLong()
+                        )
                         if (socks5User != null && socks5Pass != null) {
                             Flowdavmobile.setSocks5Auth(socks5User, socks5Pass)
                         }
@@ -180,7 +197,6 @@ class ProxyManager(private val appContext: Context, private val configReader: Co
                     running = true,
                     status = ProxyState.Status.RUNNING,
                     listenAddr = status.listenAddr.ifBlank { listenAddr },
-                    webdavUrl = status.webdavURL.orEmpty(),
                     logs = status.logs.orEmpty(),
                     startedAt = System.currentTimeMillis(),
                     passwordSaved = passwordSaved
@@ -201,6 +217,8 @@ class ProxyManager(private val appContext: Context, private val configReader: Co
     fun stop() {
         startJob?.cancel()
         startJob = null
+        testJob?.cancel()
+        testJob = null
         // Engine shutdown drains queued uploads (bounded) — keep it off the
         // main thread so the UI never blocks on JNI.
         viewModelScope.launch(Dispatchers.IO) { Flowdavmobile.stopProxy() }
@@ -208,7 +226,9 @@ class ProxyManager(private val appContext: Context, private val configReader: Co
             running = false,
             status = ProxyState.Status.STOPPED,
             sessions = 0,
-            error = ProxyState.ErrorKind.NONE
+            error = ProxyState.ErrorKind.NONE,
+            tunnel = null,
+            tunnelChecking = false
         )
     }
 
@@ -238,8 +258,8 @@ class ProxyManager(private val appContext: Context, private val configReader: Co
     /**
      * Restores UI state when the activity is (re)created while the engine is
      * still running. Called from onResume; without it the screen shows
-     * "Stopped" even though the proxy is alive. startedAt is reset to now —
-     * the session start timestamp lives in the native engine only.
+     * "Stopped" even though the proxy is alive. The start timestamp and the
+     * tunnel verdict live in this ViewModel, so they survive a rotation.
      */
     fun reconcile() {
         viewModelScope.launch {
@@ -247,16 +267,103 @@ class ProxyManager(private val appContext: Context, private val configReader: Co
             if (!s.running) return@launch
             val cur = _state.value
             if (cur.status == ProxyState.Status.RUNNING) return@launch
-            _state.value = ProxyState(
+            _state.value = cur.copy(
                 running = true,
                 status = ProxyState.Status.RUNNING,
                 listenAddr = s.listenAddr.ifBlank { cur.listenAddr },
-                webdavUrl = s.webdavURL.orEmpty(),
                 logs = s.logs.orEmpty(),
                 sessions = s.activeSessions,
-                startedAt = System.currentTimeMillis()
+                error = ProxyState.ErrorKind.NONE,
+                startedAt = cur.startedAt.takeIf { it > 0L } ?: System.currentTimeMillis()
             )
         }
+    }
+
+    /**
+     * Runs the tunnel self-test. Owned by the ViewModel so a rotation or a trip
+     * to the background neither cancels the probe nor forgets its verdict.
+     */
+    fun runConnectionTest(host: String, port: Int, user: String?, pass: String?) {
+        if (_state.value.status != ProxyState.Status.RUNNING) return
+        lastProbe = ProbeParams(host, port, user, pass)
+        testJob?.cancel()
+        _state.value = _state.value.copy(tunnelChecking = true)
+        testJob = viewModelScope.launch {
+            // A thrown probe must still clear the in-progress flag, otherwise
+            // the spinner would spin forever with no verdict.
+            val result = try {
+                withContext(Dispatchers.IO) { ConnectionTest.probe(host, port, user, pass) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "connection probe failed", e)
+                null
+            }
+            _state.value = _state.value.copy(
+                tunnelChecking = false,
+                tunnel = result?.let {
+                    TunnelCheck(
+                        ok = it.ok,
+                        kind = it.kind,
+                        ip = it.ip,
+                        detail = it.detail,
+                        testedAt = System.currentTimeMillis()
+                    )
+                }
+            )
+        }
+    }
+
+    /** Re-probes when the verdict aged out (called on resume). */
+    fun retestIfStale() = retest(force = false)
+
+    private fun retest(force: Boolean) {
+        viewModelScope.launch {
+            val params = lastProbe ?: return@launch
+            val st = _state.value
+            if (st.status != ProxyState.Status.RUNNING || st.tunnelChecking) return@launch
+            val age = st.tunnel?.let { System.currentTimeMillis() - it.testedAt } ?: Long.MAX_VALUE
+            val minAge = if (force) NETWORK_RETEST_DEBOUNCE_MS else TUNNEL_TTL_MS
+            if (age < minAge) return@launch
+            runConnectionTest(params.host, params.port, params.user, params.pass)
+        }
+    }
+
+    /**
+     * Any connectivity change invalidates the verdict — a fresh result from
+     * the previous network proves nothing. Re-probe on a new network, drop the
+     * verdict when one goes away.
+     */
+    private fun registerNetworkWatch() {
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) = retest(force = true)
+
+            override fun onLost(network: Network) {
+                // A verdict from the previous network proves nothing.
+                viewModelScope.launch {
+                    if (_state.value.tunnel != null) {
+                        _state.value = _state.value.copy(tunnel = null)
+                    }
+                }
+            }
+        }
+        runCatching {
+            cm.registerDefaultNetworkCallback(callback)
+            networkCallback = callback
+        }.onFailure { Log.w(TAG, "network watch unavailable", it) }
+    }
+
+    override fun onCleared() {
+        networkCallback?.let { callback ->
+            runCatching {
+                (appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)
+                    ?.unregisterNetworkCallback(callback)
+            }
+            networkCallback = null
+        }
+        testJob?.cancel()
+        testJob = null
     }
 
     /**
@@ -287,6 +394,8 @@ class ProxyManager(private val appContext: Context, private val configReader: Co
                 // can read it.
                 if (_state.value.status != ProxyState.Status.ERROR) {
                     val cur = _state.value
+                    testJob?.cancel()
+                    testJob = null
                     _state.value = cur.copy(
                         running = false,
                         status = if (kind == ProxyState.ErrorKind.NONE) {
@@ -296,8 +405,9 @@ class ProxyManager(private val appContext: Context, private val configReader: Co
                         },
                         sessions = 0,
                         error = kind,
-                        webdavUrl = s.webdavURL.orEmpty().ifBlank { cur.webdavUrl },
-                        logs = s.logs.orEmpty().ifBlank { cur.logs }
+                        logs = s.logs.orEmpty().ifBlank { cur.logs },
+                        tunnel = null,
+                        tunnelChecking = false
                     )
                 }
 
@@ -326,12 +436,11 @@ class ProxyManager(private val appContext: Context, private val configReader: Co
             _state.value = if (cur.status != ProxyState.Status.RUNNING) {
                 // Engine alive from a non-UI start: promote before UI
                 // STOPPED/ERROR cleanup kills its foreground service.
-                ProxyState(
+                cur.copy(
                     running = true,
                     status = ProxyState.Status.RUNNING,
                     listenAddr = s.listenAddr.ifBlank { cur.listenAddr },
-                    webdavUrl = s.webdavURL.orEmpty(),
-                    startedAt = if (cur.startedAt > 0L) cur.startedAt else System.currentTimeMillis(),
+                    startedAt = cur.startedAt.takeIf { it > 0L } ?: System.currentTimeMillis(),
                     sessions = s.activeSessions,
                     logs = s.logs ?: "",
                     error = code?.let { ProxyState.ErrorKind.fromCode(it) } ?: ProxyState.ErrorKind.NONE
@@ -340,7 +449,6 @@ class ProxyManager(private val appContext: Context, private val configReader: Co
                 cur.copy(
                     sessions = s.activeSessions,
                     logs = s.logs ?: "",
-                    webdavUrl = s.webdavURL.orEmpty().ifBlank { cur.webdavUrl },
                     error = code?.let { ProxyState.ErrorKind.fromCode(it) } ?: ProxyState.ErrorKind.NONE
                 )
             }
@@ -376,6 +484,12 @@ class ProxyManager(private val appContext: Context, private val configReader: Co
         private const val TAG = "ProxyManager"
         private const val MAX_AUTO_RECONNECTS = 3
         private const val STABLE_TICKS_TO_RESET = 60
+
+        /** Verdict older than this is re-checked on resume. */
+        private const val TUNNEL_TTL_MS = 10 * 60_000L
+
+        /** Guard against a network handoff firing several callbacks in a row. */
+        private const val NETWORK_RETEST_DEBOUNCE_MS = 5_000L
         private val RECONNECT_DELAYS = longArrayOf(2_000L, 5_000L, 15_000L)
     }
 }

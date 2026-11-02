@@ -4,12 +4,13 @@ data class ProxyState(
     val running: Boolean = false,
     val sessions: Long = 0L,
     val listenAddr: String = "",
-    val webdavUrl: String = "",
     val logs: String = "",
     val error: ErrorKind = ErrorKind.NONE,
     val status: Status = Status.STOPPED,
     val startedAt: Long = 0L,
-    val passwordSaved: Boolean = false
+    val passwordSaved: Boolean = false,
+    val tunnel: TunnelCheck? = null,
+    val tunnelChecking: Boolean = false
 ) {
     enum class Status { STOPPED, CONNECTING, RUNNING, ERROR }
 
@@ -35,3 +36,6 @@ data class ProxyState(
         }
     }
 }
+
+/** Last tunnel self-test verdict; owned by ProxyManager so it survives recreation. */
+data class TunnelCheck(val ok: Boolean, val kind: ConnectionTest.Kind, val ip: String?, val detail: String?, val testedAt: Long)

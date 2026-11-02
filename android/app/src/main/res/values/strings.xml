@@ -17,7 +17,7 @@
     <string name="webdav_url">WebDAV URL</string>
     <string name="webdav_login">WebDAV login</string>
     <string name="webdav_token">WebDAV password/token</string>
-    <string name="enc_key">Encryption key (base64, 32 bytes)</string>
+    <string name="enc_key">AES-256 key (base64, 32 bytes)</string>
     <string name="hmac_key">HMAC key (base64, 32 bytes)</string>
     <string name="socks5_user">SOCKS5 username (optional)</string>
     <string name="socks5_pass">SOCKS5 password (optional)</string>
@@ -33,13 +33,8 @@
 
     <!-- Dashboard -->
     <string name="address_label">SOCKS5 address</string>
-    <string name="address_hint">Use this in apps that support SOCKS5</string>
-    <string name="active_connections_label">Active connections</string>
-    <string name="idle_label">Idle</string>
+    <string name="active_label">Active</string>
     <string name="uptime_label">Uptime</string>
-    <string name="stats_idle_fmt">Idle · up %1$s</string>
-    <string name="stats_active_fmt">%1$s active · up %2$s</string>
-    <string name="backend_fmt">WebDAV: %1$s</string>
 
     <!-- Logs -->
     <string name="logs_label">Diagnostics</string>
@@ -139,9 +134,7 @@
     <string name="address_copied">Address copied</string>
     <string name="test_connection">Verify connection</string>
     <string name="test_connection_running">Testing…</string>
-    <string name="connection">Tunnel health</string>
     <string name="connection_not_tested">Not verified</string>
-    <string name="test_hint_not_verified">Run a check to confirm the tunnel.</string>
     <string name="how_to_use">How to use</string>
     <string name="advanced_state_expanded">Expanded</string>
     <string name="advanced_state_collapsed">Collapsed</string>
@@ -169,6 +162,11 @@
 
     <!-- Connection self-test verdicts (mapped from ConnectionTest.Kind) -->
     <string name="ct_state_connected">Connected</string>
+    <string name="ct_subtitle_fmt">%1$s · %2$s</string>
+    <string name="ct_subtitle_age_fmt">%1$s · %2$s</string>
+    <string name="ct_age_min">%1$dm ago</string>
+    <string name="ct_age_hour">%1$dh ago</string>
+    <string name="ct_exit_ip_fmt">Exit IP %1$s</string>
     <string name="ct_state_ready">Proxy ready</string>
     <string name="ct_state_not_running">Proxy not running</string>
     <string name="ct_detail_not_running">Proxy stopped — start it again</string>
@@ -177,10 +175,6 @@
     <string name="ct_storage_auth">authentication failed</string>
     <string name="ct_storage_unreachable">unreachable</string>
     <string name="ct_storage_error_fmt">%1$s</string>
-    <string name="ct_detail_exit_fmt">Exit IP %1$s · checked %2$s</string>
-    <string name="ct_checked_just_now">just now</string>
-    <string name="ct_checked_min_ago">%1$d min ago</string>
-    <string name="ct_checked_hour_ago">%1$d h ago</string>
     <string name="ct_detail_warming">Server is warming up — test again in a minute</string>
     <string name="ct_detail_silent">Server is not responding yet — test again in a minute</string>
     <string name="ct_detail_server_error">Server test failed — try again</string>

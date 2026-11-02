@@ -36,10 +36,10 @@ test-e2e-encrypted: docker-build
 	bash scripts/test_e2e.sh --encrypted
 
 fuzz:
-	go test -fuzztime=30s -fuzz '^FuzzEnvelopeUnmarshalBinary$' ./internal/transport/
-	go test -fuzztime=30s -fuzz '^FuzzEnvelopeDecode$' ./internal/transport/
-	go test -fuzztime=30s -fuzz '^FuzzDecodeEnvelopeWithCryptoNoCrypto$' ./internal/transport/
-	go test -fuzztime=30s -fuzz '^FuzzDecodeEnvelopeWithCrypto$' ./internal/transport/
+	go test -fuzztime=30s -fuzz '^FuzzEnvelopeUnmarshalBinary$$' ./internal/transport/
+	go test -fuzztime=30s -fuzz '^FuzzEnvelopeDecode$$' ./internal/transport/
+	go test -fuzztime=30s -fuzz '^FuzzDecodeEnvelopeWithCryptoNoCrypto$$' ./internal/transport/
+	go test -fuzztime=30s -fuzz '^FuzzDecodeEnvelopeWithCrypto$$' ./internal/transport/
 
 # Static analysis
 lint:

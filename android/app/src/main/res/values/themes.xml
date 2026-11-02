@@ -11,7 +11,9 @@
         <item name="android:tint">?attr/colorOnSurfaceVariant</item>
     </style>
 
-    <style name="TextAppearance.Flowdav.SectionHeader" parent="TextAppearance.Material3.LabelLarge">
+    <style name="TextAppearance.Flowdav.Micro" parent="TextAppearance.Material3.LabelSmall">
+        <item name="android:textAllCaps">true</item>
+        <item name="android:letterSpacing">0.06</item>
         <item name="android:textColor">?attr/colorOnSurfaceVariant</item>
     </style>
 </resources>

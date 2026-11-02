@@ -38,7 +38,27 @@ var (
 	logBuf   [50]string
 	logHead  int
 	logCount int
+
+	// goLog stays UTC until Kotlin tells us the device offset: Go on Android
+	// has no access to the system timezone.
+	logZoneMu sync.Mutex
+	logZone   = time.UTC
 )
+
+// SetTimezoneOffset reports how many minutes the device clock is ahead of UTC.
+// Diagnostics timestamps use it so they match what the user sees on the phone
+// instead of drifting by the timezone offset.
+func SetTimezoneOffset(minutes int) {
+	logZoneMu.Lock()
+	logZone = time.FixedZone("device", minutes*60)
+	logZoneMu.Unlock()
+}
+
+func logLocation() *time.Location {
+	logZoneMu.Lock()
+	defer logZoneMu.Unlock()
+	return logZone
+}
 
 // Version returns the build version of the gomobile bridge.
 // It is set at build time via -ldflags.
@@ -56,7 +76,7 @@ func IsEncryptedConfig(data []byte) bool {
 func logEvent(format string, args ...interface{}) {
 	msg := fmt.Sprintf(format, args...)
 	logger.Info("%s", msg)
-	ts := time.Now().Format("15:04:05")
+	ts := time.Now().In(logLocation()).Format("15:04:05")
 	entry := ts + " " + msg
 
 	logMu.Lock()
@@ -117,8 +137,7 @@ type Status struct {
 	ActiveSessions int
 	ListenAddr     string
 	ErrorCode      string
-	ProcessedFiles int    `json:"processed_files"`
-	WebdavURL      string `json:"webdav_url"`
+	ProcessedFiles int `json:"processed_files"`
 	Logs           string
 }
 
@@ -509,13 +528,9 @@ func GetStatus() *Status {
 	e := eng
 	addr := currentAddr
 	errCode := lastErrCode
-	wdavURL := ""
-	if lastCfg != nil && lastCfg.WebDAV != nil {
-		wdavURL = lastCfg.WebDAV.URL
-	}
 	mu.Unlock()
 
-	s := &Status{Running: e != nil, ListenAddr: addr, ErrorCode: string(errCode), WebdavURL: wdavURL}
+	s := &Status{Running: e != nil, ListenAddr: addr, ErrorCode: string(errCode)}
 	if e != nil {
 		stats := e.Stats()
 		s.ActiveSessions = stats.ActiveSessions

@@ -19,7 +19,6 @@ import android.text.TextPaint
 import android.text.method.LinkMovementMethod
 import android.text.style.ClickableSpan
 import android.text.style.ForegroundColorSpan
-import android.transition.TransitionManager
 import android.util.Base64
 import android.util.Log
 import android.view.View
@@ -55,7 +54,6 @@ import com.journeyapps.barcodescanner.ScanOptions
 import java.io.File
 import java.net.InetSocketAddress
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -64,6 +62,9 @@ import org.json.JSONObject
 
 /** Default SOCKS5 listen endpoint; shared with ProxyManager.startFromSaved. */
 internal const val DEFAULT_LISTEN_ADDR = "127.0.0.1:1080"
+
+private const val MINUTE_MS = 60_000L
+private const val HOUR_MS = 3_600_000L
 
 class MainActivity : AppCompatActivity() {
 
@@ -84,10 +85,7 @@ class MainActivity : AppCompatActivity() {
     private var proxyServiceStarted = false
     private var autoScrollLogs = false
     private var logExpanded = false
-    private var testSpin: android.animation.ObjectAnimator? = null
-    private var testJob: Job? = null
-    private var lastTestResult: ConnectionTest.Result? = null
-    private var lastTestAt = 0L
+    private var lastAutoScrolledLogs = ""
     private var lastStatus: ProxyState.Status? = null
     private var lastError: ProxyState.ErrorKind? = null
     private var clipboardOffered = false
@@ -272,6 +270,7 @@ class MainActivity : AppCompatActivity() {
         // The engine may still be running (activity recreated or user
         // returned) — reflect it instead of showing "Stopped".
         proxyManager.reconcile()
+        proxyManager.retestIfStale()
         maybeOfferClipboardImport()
     }
 
@@ -282,10 +281,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        testJob?.cancel()
-        testJob = null
-        testSpin?.cancel()
-        testSpin = null
         _binding = null
         super.onDestroy()
     }
@@ -298,6 +293,17 @@ class MainActivity : AppCompatActivity() {
         outState.putBoolean("logExpanded", logExpanded)
         outState.putBoolean("clipboardOffered", clipboardOffered)
         proxyManager.saveDraft(collectManualFields())
+    }
+
+    /**
+     * One source for the two things that depend on scroll position: whether the
+     * log tail may auto-follow, and whether content sits under the pinned
+     * header (which draws a hairline boundary).
+     */
+    private fun syncScrollAffordances() {
+        val sv = binding.contentScroll
+        autoScrollLogs = sv.getChildAt(0).bottom - (sv.height + sv.scrollY) <= 0
+        binding.statusDivider.isVisible = sv.scrollY > 0
     }
 
     private fun setupListeners() {
@@ -351,15 +357,14 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.contentScroll.viewTreeObserver.addOnScrollChangedListener {
-            val sv = binding.contentScroll
-            autoScrollLogs = sv.getChildAt(0).bottom - (sv.height + sv.scrollY) <= 0
+            syncScrollAffordances()
         }
+        // Restore the affordances after a recreation that restored scrollY.
+        binding.contentScroll.post { syncScrollAffordances() }
 
         binding.advancedHeader.setOnClickListener {
             val expanded = binding.advancedContent.isVisible
             advancedExpanded = !expanded
-            // Expansion moves siblings too — animate the scroll container.
-            TransitionManager.beginDelayedTransition(binding.contentScroll)
             binding.advancedContent.visibility = if (expanded) View.GONE else View.VISIBLE
             binding.advancedArrow.animate()
                 .rotation(if (advancedExpanded) 180f else 0f)
@@ -375,6 +380,12 @@ class MainActivity : AppCompatActivity() {
         binding.logHeader.setOnClickListener {
             logExpanded = !logExpanded
             applyLogExpandedState(animate = true)
+            if (logExpanded) {
+                // Fresh expansion jumps to the newest line even when the log
+                // text has not changed since the panel was collapsed.
+                lastAutoScrolledLogs = proxyManager.state.value.logs
+                binding.contentScroll.post { binding.contentScroll.fullScroll(View.FOCUS_DOWN) }
+            }
         }
 
         binding.copyLogsBtn.setOnClickListener {
@@ -588,14 +599,11 @@ class MainActivity : AppCompatActivity() {
                     if (lastStatus != null) {
                         logExpanded = false
                     }
-                    resetTestUi()
                 }
 
                 ProxyState.Status.CONNECTING -> Unit
 
-                ProxyState.Status.RUNNING -> {
-                    if (statusChanged) resetTestUi()
-                }
+                ProxyState.Status.RUNNING -> Unit
 
                 ProxyState.Status.ERROR -> {
                     logExpanded = isRetryableError(state.error)
@@ -617,6 +625,15 @@ class MainActivity : AppCompatActivity() {
             ProxyState.Status.ERROR -> renderError(state)
         }
 
+        // The tunnel check only applies to a live proxy. While it runs, the
+        // refresh glyph is swapped for the same spinner the connecting state
+        // uses — one visual language for "work in progress".
+        val running = state.status == ProxyState.Status.RUNNING
+        binding.testSlot.isVisible = running
+        binding.testConnectionButton.isVisible = running && !state.tunnelChecking
+        binding.testProgress.isVisible = running && state.tunnelChecking
+
+        renderHeader(state)
         updateConfigUi()
         updateStartHint()
     }
@@ -633,17 +650,13 @@ class MainActivity : AppCompatActivity() {
         setButtonTint()
         setInputsEnabled(true)
         binding.logSection.visibility = View.GONE
+        lastAutoScrolledLogs = ""
         stopProxyService()
     }
 
     private fun renderConnecting() {
         val color = getColorFromAttr(com.google.android.material.R.attr.colorTertiary)
-        setStatusUi(
-            color,
-            color,
-            getString(R.string.status_connecting),
-            getString(R.string.status_detail_connecting)
-        )
+        setStatusUi(color, color, getString(R.string.status_connecting))
         binding.statusDot.visibility = View.GONE
         binding.connectingProgress.visibility = View.VISIBLE
         binding.dashboard.visibility = View.GONE
@@ -664,18 +677,16 @@ class MainActivity : AppCompatActivity() {
         setInputsEnabled(false)
         binding.dashboard.visibility = View.VISIBLE
         binding.addrValue.text = state.listenAddr.ifBlank { DEFAULT_LISTEN_ADDR }
-        binding.addrValue.contentDescription =
-            "${getString(R.string.address_label)}: ${state.listenAddr.ifBlank { DEFAULT_LISTEN_ADDR }}"
 
         updateRuntimeStats(state)
 
-        val host = backendHost(state.webdavUrl)
-        binding.backendText.isVisible = host != null
-        binding.backendText.text = host?.let { getString(R.string.backend_fmt, it) }
-        binding.backendText.contentDescription = binding.backendText.text
-
         renderDiagnostics(state, showEmpty = true)
-        if (logExpanded && autoScrollLogs) {
+        // Scroll only when the log content actually changes. Re-scrolling on
+        // every 1s status tick made the diagnostics panel jump under the user.
+        if (logExpanded && autoScrollLogs &&
+            state.logs.isNotBlank() && state.logs != lastAutoScrolledLogs
+        ) {
+            lastAutoScrolledLogs = state.logs
             binding.contentScroll.post { binding.contentScroll.fullScroll(View.FOCUS_DOWN) }
         }
 
@@ -693,26 +704,14 @@ class MainActivity : AppCompatActivity() {
         val sessionsText = java.text.NumberFormat.getInstance().format(state.sessions)
         val elapsed = if (state.startedAt > 0L) System.currentTimeMillis() - state.startedAt else 0L
         val uptimeText = formatDuration(elapsed)
-        val hasSessions = state.sessions > 0
-        binding.statsText.text = if (hasSessions) {
-            getString(R.string.stats_active_fmt, sessionsText, uptimeText)
-        } else {
-            getString(R.string.stats_idle_fmt, uptimeText)
-        }
-        binding.statsText.contentDescription = if (hasSessions) {
-            "${getString(R.string.active_connections_label)}: $sessionsText, " +
-                "${getString(R.string.uptime_label)}: $uptimeText"
-        } else {
-            "${getString(R.string.idle_label)}, ${getString(R.string.uptime_label)}: $uptimeText"
-        }
-        if (lastTestResult != null && testSpin == null) {
-            applyTestResult(lastTestResult!!)
-        }
+        binding.activeValue.text = sessionsText
+        binding.uptimeValue.text = uptimeText
+        renderHeader(state)
     }
 
     private fun renderError(state: ProxyState) {
         val color = getColorFromAttr(androidx.appcompat.R.attr.colorError)
-        setStatusUi(color, color, getString(R.string.status_error), errorMessage(state.error))
+        setStatusUi(color, color, getString(R.string.status_error))
         binding.statusDot.visibility = View.VISIBLE
         binding.connectingProgress.visibility = View.GONE
         binding.dashboard.visibility = View.GONE
@@ -742,6 +741,7 @@ class MainActivity : AppCompatActivity() {
         val editorVisible =
             status == ProxyState.Status.STOPPED || status == ProxyState.Status.ERROR
         binding.modeToggle.visibility = if (editorVisible) View.VISIBLE else View.GONE
+        binding.setupCard.visibility = if (editorVisible) View.VISIBLE else View.GONE
         binding.fileSection.visibility = if (editorVisible && !isManualMode) View.VISIBLE else View.GONE
         binding.manualSection.visibility = if (editorVisible && isManualMode) View.VISIBLE else View.GONE
         binding.advancedHeader.visibility = if (editorVisible) View.VISIBLE else View.GONE
@@ -815,21 +815,86 @@ class MainActivity : AppCompatActivity() {
         else -> false
     }
 
-    private fun backendHost(raw: String): String? {
-        if (raw.isBlank()) return null
-        return runCatching {
-            val uri = raw.toUri()
-            val host = uri.host ?: return@runCatching raw
-            if (uri.port > 0) "$host:${uri.port}" else host
-        }.getOrNull()
-    }
-
-    private fun setStatusUi(dotColor: Int, textColor: Int, text: String, detail: String? = null) {
+    private fun setStatusUi(dotColor: Int, textColor: Int, text: String) {
         (binding.statusDot.background as? GradientDrawable)?.setColor(dotColor)
         binding.statusText.setTextColor(textColor)
         binding.statusText.text = text
-        binding.statusDetailText.text = detail.orEmpty()
-        binding.statusDetailText.isVisible = !detail.isNullOrBlank()
+    }
+
+    /**
+     * Single writer of the header subtitle: RUNNING owns the tunnel verdict,
+     * every other state shows its own detail (or nothing). Keeping one writer
+     * removes the old ordering dependency between the state render and the
+     * self-test result.
+     */
+    private fun renderHeader(state: ProxyState) {
+        val text: String?
+        val color: Int
+        when (state.status) {
+            ProxyState.Status.RUNNING -> {
+                text = tunnelSubtitle(state)
+                color = getColorFromAttr(
+                    if (state.tunnel?.ok == false) {
+                        androidx.appcompat.R.attr.colorError
+                    } else {
+                        com.google.android.material.R.attr.colorOnSurfaceVariant
+                    }
+                )
+            }
+
+            ProxyState.Status.CONNECTING -> {
+                text = getString(R.string.status_detail_connecting)
+                color = getColorFromAttr(com.google.android.material.R.attr.colorOnSurfaceVariant)
+            }
+
+            ProxyState.Status.ERROR -> {
+                text = errorMessage(state.error)
+                color = getColorFromAttr(androidx.appcompat.R.attr.colorError)
+            }
+
+            ProxyState.Status.STOPPED -> {
+                text = null
+                color = 0
+            }
+        }
+        if (text == null) {
+            binding.statusDetailText.isVisible = false
+            return
+        }
+        binding.statusDetailText.setTextColor(color)
+        // Written on change only: the age suffix ticks every minute and must
+        // not churn the view (it is a plain text node, not a live region).
+        if (binding.statusDetailText.text?.toString() != text) {
+            binding.statusDetailText.text = text
+        }
+        binding.statusDetailText.isVisible = true
+    }
+
+    private fun tunnelSubtitle(state: ProxyState): String {
+        if (state.tunnelChecking) return getString(R.string.test_connection_running)
+        val check = state.tunnel ?: return getString(R.string.connection_not_tested)
+        val verdict = TunnelVerdict.of(check.kind, check.detail, check.ip)
+        val title = getString(verdict.title)
+        val detail = verdict.detail?.let {
+            verdict.arg?.let { arg -> getString(it, arg) } ?: getString(it)
+        }
+        val base = if (detail == null) title else getString(R.string.ct_subtitle_fmt, title, detail)
+        val age = System.currentTimeMillis() - check.testedAt
+        return when {
+            age < MINUTE_MS -> base
+
+            age < HOUR_MS -> getString(
+                R.string.ct_subtitle_age_fmt,
+                base,
+                getString(R.string.ct_age_min, (age / MINUTE_MS).toInt())
+            )
+
+            else -> getString(
+                R.string.ct_subtitle_age_fmt,
+                base,
+                getString(R.string.ct_age_hour, (age / HOUR_MS).toInt())
+            )
+        }
     }
 
     private fun errorMessage(kind: ProxyState.ErrorKind): String = getString(
@@ -1010,6 +1075,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun applyLogExpandedState(animate: Boolean = false) {
         binding.logText.visibility = if (logExpanded) View.VISIBLE else View.GONE
+        binding.copyLogsBtn.visibility = if (logExpanded) View.VISIBLE else View.GONE
         if (animate) {
             binding.logArrow.animate()
                 .rotation(if (logExpanded) 180f else 0f)
@@ -1239,125 +1305,7 @@ class MainActivity : AppCompatActivity() {
         val host = addr.substringBeforeLast(":").removeSurrounding("[", "]")
         val user = binding.socks5UserInput.text?.toString()?.ifBlank { null }
         val pass = binding.socks5PassInput.text?.toString()?.ifBlank { null }
-        lastTestResult = null
-        lastTestAt = 0L
-        startTestSpin()
-        binding.testStatusText.text = getString(R.string.test_connection_running)
-        binding.testStatusText.setTextColor(
-            getColorFromAttr(com.google.android.material.R.attr.colorOnSurface)
-        )
-        binding.testDetailText.visibility = View.GONE
-        testJob?.cancel()
-        testJob = lifecycleScope.launch {
-            val result = withContext(Dispatchers.IO) { ConnectionTest.probe(host, port, user, pass) }
-            _binding ?: return@launch
-            stopTestSpin()
-            showTestResult(result)
-        }
-    }
-
-    /** Same icon, just spinning — no size swap while a test runs. */
-    private fun startTestSpin() {
-        binding.testConnectionButton.isEnabled = false
-        testSpin = android.animation.ObjectAnimator.ofFloat(
-            binding.testConnectionButton,
-            View.ROTATION,
-            0f,
-            360f
-        ).apply {
-            duration = 900
-            repeatCount = android.animation.ValueAnimator.INFINITE
-            interpolator = android.view.animation.LinearInterpolator()
-            start()
-        }
-    }
-
-    private fun stopTestSpin() {
-        testSpin?.cancel()
-        testSpin = null
-        binding.testConnectionButton.rotation = 0f
-        binding.testConnectionButton.isEnabled = true
-    }
-
-    private fun resetTestUi() {
-        testJob?.cancel()
-        testJob = null
-        stopTestSpin()
-        lastTestResult = null
-        lastTestAt = 0L
-        binding.testStatusText.text = getString(R.string.connection_not_tested)
-        binding.testStatusText.setTextColor(
-            getColorFromAttr(com.google.android.material.R.attr.colorOnSurfaceVariant)
-        )
-        binding.testDetailText.text = getString(R.string.test_hint_not_verified)
-        binding.testDetailText.visibility = View.VISIBLE
-    }
-
-    private fun showTestResult(r: ConnectionTest.Result) {
-        lastTestResult = r
-        lastTestAt = System.currentTimeMillis()
-        applyTestResult(r)
-    }
-
-    /** Headline = state (accent); detail = exit IP/time (muted). */
-    private fun applyTestResult(r: ConnectionTest.Result) {
-        val color = getColorFromAttr(
-            if (r.ok) {
-                com.google.android.material.R.attr.colorOnSurface
-            } else {
-                androidx.appcompat.R.attr.colorError
-            }
-        )
-        val (title, detail) = testVerdict(r)
-        binding.testStatusText.text = title
-        binding.testStatusText.setTextColor(color)
-        if (detail != null) {
-            binding.testDetailText.text = detail
-            binding.testDetailText.visibility = View.VISIBLE
-        } else {
-            binding.testDetailText.visibility = View.GONE
-        }
-    }
-
-    private fun checkedLabel(): String {
-        if (lastTestAt <= 0L) return getString(R.string.ct_checked_just_now)
-        val elapsed = System.currentTimeMillis() - lastTestAt
-        return when {
-            elapsed < 60_000L -> getString(R.string.ct_checked_just_now)
-
-            elapsed < 3_600_000L -> getString(
-                R.string.ct_checked_min_ago,
-                (elapsed / 60_000L).toInt()
-            )
-
-            else -> getString(R.string.ct_checked_hour_ago, (elapsed / 3_600_000L).toInt())
-        }
-    }
-
-    private fun testVerdict(r: ConnectionTest.Result): Pair<String, String?> = when (r.kind) {
-        ConnectionTest.Kind.PROXY_NOT_RUNNING ->
-            getString(R.string.ct_state_not_running) to getString(R.string.ct_detail_not_running)
-
-        ConnectionTest.Kind.STORAGE ->
-            getString(R.string.ct_state_storage_error) to when (r.detail) {
-                "not_running" -> getString(R.string.ct_storage_not_running)
-                "storage_auth" -> getString(R.string.ct_storage_auth)
-                "storage_unreachable" -> getString(R.string.ct_storage_unreachable)
-                else -> getString(R.string.ct_storage_error_fmt, r.detail)
-            }
-
-        ConnectionTest.Kind.OK_EXIT ->
-            getString(R.string.ct_state_connected) to
-                getString(R.string.ct_detail_exit_fmt, r.ip, checkedLabel())
-
-        ConnectionTest.Kind.OK_SERVER_TIMEOUT ->
-            getString(R.string.ct_state_ready) to getString(R.string.ct_detail_warming)
-
-        ConnectionTest.Kind.OK_SERVER_SILENT ->
-            getString(R.string.ct_state_ready) to getString(R.string.ct_detail_silent)
-
-        ConnectionTest.Kind.OK_SERVER_ERROR ->
-            getString(R.string.ct_state_ready) to getString(R.string.ct_detail_server_error)
+        proxyManager.runConnectionTest(host, port, user, pass)
     }
 
     // A dialog is the canonical surface for a brief, read-once explanation.
