@@ -85,11 +85,13 @@ concatenated into a single WebDAV file (see [Multiplexing](#multiplexing)).
  0                   1                   2                   3
  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|  Magic (0x1F) |  Version (1)  |      SessionID Length         |
+|  Magic (0x1F) | Version (1 B) |      SessionID Length         |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 |                       SessionID (variable)                     |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 |                       Sequence Number (uint64 BE)              |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                  Timestamp (uint64 BE, Unix ms)                |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 |    TargetAddr Length           |   TargetAddr (variable)       |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
@@ -104,30 +106,31 @@ concatenated into a single WebDAV file (see [Multiplexing](#multiplexing)).
 | Field | Type | Offset | Size | Description |
 |-------|------|--------|------|-------------|
 | Magic | uint8 | 0 | 1 | Always `0x1F`. Used to identify flowdav envelopes. |
-| Version | uint8 | 1 | 1 | Protocol version. Current: `0x01`. |
+| Version | uint8 | 1 | 1 | Protocol version. Current: `0x02`. |
 | SessionID Length | uint16 BE | 2 | 2 | Length of the SessionID field in bytes. Max 65535. |
 | SessionID | UTF-8 string | 4 | variable | Unique session identifier. Typically a 32-char hex string (16 random bytes). |
 | Sequence Number | uint64 BE | 4 + sidLen | 8 | Monotonically increasing per session. Starts at 0. |
-| TargetAddr Length | uint16 BE | 12 + sidLen | 2 | Length of the TargetAddr field in bytes. Max 65535. |
-| TargetAddr | UTF-8 string | 14 + sidLen | variable | Only valid on seq=0. Format: `host:port`. |
-| Close | uint8 | 14 + sidLen + addrLen | 1 | `0` = normal, `1` = sender is closing its write side. |
-| Payload Length | uint32 BE | 15 + sidLen + addrLen | 4 | Length of Payload in bytes. Max `MaxMessageSize`. |
-| Payload | bytes | 19 + sidLen + addrLen | variable | Raw application data (SOCKS5 segment). |
-| BackendIdx | uint8 | 19 + sidLen + addrLen + payLen | 1 | WebDAV backend index for multi-backend mode. Default 0. |
+| Timestamp | uint64 BE | 12 + sidLen | 8 | Sender wall clock, Unix milliseconds. A receiver refuses to open a session for an envelope outside the clock-skew window, so captured files cannot be replayed later. `0` = unset (tests only). |
+| TargetAddr Length | uint16 BE | 20 + sidLen | 2 | Length of the TargetAddr field in bytes. Max 65535. |
+| TargetAddr | UTF-8 string | 22 + sidLen | variable | Set on every envelope of a session; the receiver uses it when creating the session (normally seq=0). Format: `host:port`. |
+| Close | uint8 | 22 + sidLen + addrLen | 1 | `0` = normal, `1` = sender has finished sending. The receiver treats it as end of stream and closes the whole session (there is no half-close). |
+| Payload Length | uint32 BE | 23 + sidLen + addrLen | 4 | Length of Payload in bytes. Max `MaxMessageSize`. |
+| Payload | bytes | 27 + sidLen + addrLen | variable | Raw application data (SOCKS5 segment). |
+| BackendIdx | uint8 | 27 + sidLen + addrLen + payLen | 1 | WebDAV backend index for multi-backend mode. Default 0. |
 
-**Total header overhead:** 20 bytes + session ID length + target address length
+**Total header overhead:** 28 bytes + session ID length + target address length
 (not including payload).
 
 ### Decoding
 
-1. Read 2 bytes. Validate Magic == `0x1F`, Version == `0x01`. Reject
+1. Read 2 bytes. Validate Magic == `0x1F`, Version == `0x02`. Reject
    unknown values.
 2. Read SessionID Length (u16 BE), then SessionID bytes.
-3. Read Sequence Number (u64 BE).
+3. Read Sequence Number (u64 BE), then Timestamp (u64 BE).
 4. Read TargetAddr Length (u16 BE), then TargetAddr bytes.
 5. Read Close flag (1 byte).
 6. Read Payload Length (u32 BE), then Payload bytes.
-7. Read BackendIdx (1 byte). If the stream ends (unexpected EOF), default to 0.
+7. Read BackendIdx (1 byte). It is required; a truncated stream is an error.
 
 ---
 
@@ -135,7 +138,8 @@ concatenated into a single WebDAV file (see [Multiplexing](#multiplexing)).
 
 When encryption is enabled (the normal case), each envelope is wrapped in a
 crypto layer before being written to WebDAV. The encryption envelope
-contains one or more binary envelopes.
+contains one binary envelope (muxing happens by concatenating
+encrypted frames in one file, not by packing several envelopes into one frame).
 
 ### On-disk / On-wire layout
 
@@ -165,14 +169,14 @@ contains one or more binary envelopes.
  0
  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-| Compress Flag |  Envelope(s)...
+| Compress Flag |    Envelope...
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ```
 
 | Field | Type | Size | Description |
 |-------|------|------|-------------|
-| Compress Flag | uint8 | 1 | `0x00` = no compression, `0x01` = gzip compressed. |
-| Envelope(s) | bytes | variable | One or more [Binary Envelopes](#binary-envelope-format), optionally gzip-compressed as a block. |
+| Compress Flag | uint8 | 1 | `0x00` = no compression, `0x01` = gzip compressed, `0x02` = authenticated padding (end of stream). |
+| Envelope | bytes | variable | One [Binary Envelope](#binary-envelope-format), optionally gzip-compressed. Muxing concatenates encrypted frames in one file. |
 
 ### Decryption flow
 
@@ -183,15 +187,16 @@ contains one or more binary envelopes.
 4. Extract 12-byte nonce from ciphertext start.
 5. AES-256-GCM decrypt remainder (nonce → plaintext).
 6. Read Compress Flag byte:
-   - `0x00` → read envelopes directly from remaining bytes.
-   - `0x01` → gzip-decompress remaining bytes, then read envelopes.
-   - Any other value → backward-compatible: assume no flag byte (legacy
-     format), treat entire plaintext as envelope data.
+   - `0x00` → read the envelope directly from the remaining bytes.
+   - `0x01` → gzip-decompress the remaining bytes, then read the envelope.
+   - `0x02` → authenticated tail padding; the rest of the file is ignored
+     and the stream ends cleanly (see [Tail Padding](#tail-padding)).
+   - Any other value → reject the frame.
 
 ### Encryption flow
 
-1. Marshal the envelope(s) into binary format (`MarshalBinary`).
-2. If raw payload ≥ 256 bytes, attempt gzip compression. If compressed
+1. Marshal the envelope into binary format (`MarshalBinary`).
+2. If the marshalled envelope ≥ 256 bytes, attempt gzip compression. If compressed
    output is smaller, prepend `0x01` and use compressed data.
 3. Otherwise prepend `0x00` and use uncompressed data.
 4. Generate random 12-byte nonce.
@@ -209,14 +214,24 @@ No length prefix, no HMAC, no AES.
 
 ## Compression
 
-Compression is applied to the raw envelope data BEFORE encryption (so the
+Compression is applied to the marshalled envelope BEFORE encryption (so the
 encrypted payload does not reveal compressibility).
 
-- **Threshold:** 256 bytes or more of raw envelope data.
+- **Threshold:** 256 bytes or more of marshalled envelope data.
 - **Algorithm:** gzip (deflate) with default compression level.
-- **Flag byte** (see Wire Format): `0x00` = uncompressed, `0x01` = gzip.
+- **Flag byte** (see Wire Format): `0x00` = uncompressed, `0x01` = gzip,
+  `0x02` = authenticated padding frame (end of stream); other values are rejected.
 - **Edge case:** If compression does not reduce size, the flag is `0x00`
   and the original (uncompressed) data is used.
+
+### Tail Padding
+
+When `padding_size` is set, each uploaded file ends with one extra encrypted
+frame whose plaintext begins with the padding flag `0x02` followed by random
+bytes. The frame is authenticated exactly like a data frame (AES-GCM + HMAC),
+so a storage observer cannot distinguish it from payload, while the decoder
+stops at it with a clean end of stream. Padding brings the file size to a
+bucket boundary plus random slack, hiding the true payload size.
 
 ---
 
@@ -249,6 +264,17 @@ A fresh 12-byte nonce is generated from `crypto/rand` for every
 encrypted write. Nonces are never reused because each write produces a
 new random value.
 
+### Context binding (AAD)
+
+Both AES-GCM operations authenticate additional data (AAD): the internal
+filename of the file being written, which starts with the direction byte
+(`r` = request, `s` = response). A frame is therefore valid only in the file
+it was written to. Copying a request file into the response directory, or
+renaming it to a different internal name, makes decryption fail.
+
+This is a wire-compatibility change: client and server must run the same
+protocol generation. Frames written by older versions are rejected.
+
 ---
 
 ## Session Lifecycle
@@ -272,7 +298,7 @@ new random value.
    transmit data from all sessions, wraps each in an Envelope with an
    incrementing sequence number, and uploads them to WebDAV as files
    (with optional tail padding when `padding_size` is set).
-3. Server polls every `poll_ticker_ms` (default 500 ms) for new files
+3. Server polls every `min_poll_ms` (default 500 ms, backing off to `max_poll_ms` when idle) for new files
    with the expected direction prefix.
 4. Server downloads each new file, decrypts it, extracts envelopes, and
    delivers payloads to the target TCP connection via `ProcessRx`.
@@ -283,8 +309,9 @@ new random value.
    `Close = true` on the last envelope.
 2. The receiver sends a final response and also sets `Close = true`.
 3. The session is removed from the engine.
-4. A tombstone entry prevents re-processing of delayed packets for
-   30 seconds. GC runs every 30s, so entries may persist up to ~60s.
+4. A tombstone entry prevents re-processing of delayed packets and replayed
+   files for 10 minutes. GC runs every 30s, so entries may persist slightly
+   longer.
 
 ### 4. Idle timeout
 
@@ -314,7 +341,7 @@ a single file to reduce storage API calls and metadata overhead.
 
 ### On the receiving side
 
-`DecodeEnvelopeWithCrypto` reads and decodes envelopes in a loop until
+`decodeEnvelopeWithCrypto` reads and decodes frames in a loop until
 the input stream is exhausted. Each envelope references its `SessionID`
 for demultiplexing.
 
@@ -330,8 +357,10 @@ for demultiplexing.
 | `MaxRxQueueBytes` | — | 256 MB | Out-of-order packet queue byte limit per session (capped alongside count). |
 | Retry attempts | — | 3 | Number of storage operation retries before giving up. HTTP 429 is not retried (60 s cooldown); the operation immediately fails over to another backend. |
 | Idle timeout | 10 s (configurable) | — | Session idle timeout before forced close. Set via `idle_timeout_ms` in config. |
-| Tombstone TTL | — | 30 s (up to ~60 s with GC) | Closed-session tombstones prevent re-processing of delayed packets. |
-| Padding size | Off | — | Tail padding bucket (bytes). Set via `padding_size`. Hides exact payload size from storage observer. |
+| Tombstone TTL | — | 10 min | Closed-session tombstones prevent re-processing of delayed packets and replayed files. |
+| Clock skew | — | ±5 min | Maximum difference between sender and receiver clocks for a new session. Outside it the envelope is treated as stale/replayed and dropped. |
+| Stale file TTL | — | 15 min | Unprocessed payload files older than this are garbage-collected; they can no longer create a session anyway. |
+| Padding size | Off | — | Tail padding bucket (bytes, minimum 64 when enabled). Set via `padding_size`. Hides exact payload size from storage observer. |
 | Hold max | Off | — | Server-side random delay before flushing (ms). Set via `hold_ms`. Adds latency. |
 
 ### Poll intervals

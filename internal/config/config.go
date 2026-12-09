@@ -148,15 +148,11 @@ type AppConfig struct {
 	// Applied to both transport.MaxMessageSize and storage.MaxFileSize.
 	MaxMessageSize int `json:"max_message_size,omitempty"`
 
-	// HealthPort enables a lightweight HTTP health server on this port.
-	// When set, a GET /health endpoint is available returning JSON Engine stats.
-	// If empty, no health server is started (zero overhead).
+	// HealthPort enables a loopback-only GET /health endpoint with engine stats.
 	HealthPort string `json:"health_port,omitempty"`
 
-	// TLSFingerprint sets the TLS fingerprint profile for WebDAV connections.
-	// Supported: "" (default=Chrome 133), "chrome", "chrome_auto".
-	// Hardcoded to Chrome 133 when unset — no need to configure unless you
-	// need a different profile for compatibility reasons.
+	// TLSFingerprint selects the WebDAV TLS profile: "" / "chrome" (Chrome 133)
+	// or "chrome_auto".
 	TLSFingerprint string `json:"tls_fingerprint,omitempty"`
 
 	// IdleTimeoutMs is the session idle timeout in milliseconds.
@@ -165,8 +161,8 @@ type AppConfig struct {
 	IdleTimeoutMs int `json:"idle_timeout_ms,omitempty"`
 
 	// PaddingSize is the bucket size in bytes for tail padding.
-	// All uploaded files are padded to a multiple of this size
-	// plus random slack. 0 = disabled.
+	// All uploaded files are padded to a multiple of this size plus random
+	// slack. 0 = disabled; minimum 64 when enabled.
 	PaddingSize int `json:"padding_size,omitempty"`
 
 	// HoldMs is the maximum random delay in milliseconds before
@@ -197,7 +193,11 @@ func ValidateAppConfig(cfg *AppConfig) error {
 	}
 
 	if hasBackendsArray {
-		// Multi-backend mode
+		// Multi-backend mode: top-level connection fields would be silently
+		// ignored, so reject them instead of pretending they apply.
+		if cfg.WebDAV.Login != "" || cfg.WebDAV.Token != "" || cfg.WebDAV.BasePath != "" {
+			return fmt.Errorf("webdav.login/token/base_path cannot be combined with webdav.backends; configure them per backend")
+		}
 		if len(cfg.WebDAV.Backends) < 2 {
 			return fmt.Errorf("webdav.backends requires at least 2 backends, got %d", len(cfg.WebDAV.Backends))
 		}
@@ -212,7 +212,7 @@ func ValidateAppConfig(cfg *AppConfig) error {
 			}
 		}
 	} else if hasLegacyBackend {
-		// Single backend mode (legacy format)
+		// Single-backend mode (webdav.url)
 		if cfg.WebDAV.BasePath != "" {
 			if err := ValidateBasePath(cfg.WebDAV.BasePath, "webdav.base_path"); err != nil {
 				return err
@@ -257,12 +257,49 @@ func ValidateAppConfig(cfg *AppConfig) error {
 		return fmt.Errorf("max_message_size must be at most %d (1GB), got %d", MaxMaxMessageSize, cfg.MaxMessageSize)
 	}
 
-	// Validate poll intervals (if set).
-	if cfg.RefreshRateMs < 0 || cfg.MinPollMs < 0 || cfg.MaxPollMs < 0 {
-		return fmt.Errorf("poll intervals must not be negative")
+	// Duration-like fields are multiplied by time.Millisecond when applied;
+	// values above this overflow int64 into a negative duration and turn
+	// timers into busy loops.
+	const maxDurationMs = int64(1<<63-1) / 1_000_000
+	msFields := []struct {
+		name string
+		v    int
+	}{
+		{"refresh_rate_ms", cfg.RefreshRateMs},
+		{"min_poll_ms", cfg.MinPollMs},
+		{"max_poll_ms", cfg.MaxPollMs},
+		{"flush_rate_ms", cfg.FlushRateMs},
+		{"idle_timeout_ms", cfg.IdleTimeoutMs},
+		{"hold_ms", cfg.HoldMs},
+	}
+	for _, f := range msFields {
+		if f.v < 0 {
+			return fmt.Errorf("%s must not be negative", f.name)
+		}
+		if int64(f.v) > maxDurationMs {
+			return fmt.Errorf("%s is too large: %d", f.name, f.v)
+		}
 	}
 	if cfg.MinPollMs > 0 && cfg.MaxPollMs > 0 && cfg.MinPollMs > cfg.MaxPollMs {
 		return fmt.Errorf("min_poll_ms (%d) must not exceed max_poll_ms (%d)", cfg.MinPollMs, cfg.MaxPollMs)
+	}
+
+	// Numeric knobs whose negative values would be silently ignored by
+	// setters that check "> 0" (hiding a config mistake).
+	if cfg.MaxMessageSize < 0 {
+		return fmt.Errorf("max_message_size must not be negative")
+	}
+	if cfg.PaddingSize < 0 {
+		return fmt.Errorf("padding_size must not be negative")
+	}
+	if cfg.PaddingSize > 0 && cfg.PaddingSize < 64 {
+		return fmt.Errorf("padding_size must be at least 64 when enabled, got %d", cfg.PaddingSize)
+	}
+	if cfg.MaxConnections < 0 {
+		return fmt.Errorf("max_connections must not be negative")
+	}
+	if cfg.MaxSessions < 0 {
+		return fmt.Errorf("max_sessions must not be negative")
 	}
 
 	// Validate LogLevel (if set)
@@ -437,10 +474,10 @@ func IsEncryptedConfig(data []byte) bool {
 }
 
 // utf8BOM is the UTF-8 byte order mark some editors prepend to JSON files.
-var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
+const utf8BOM = "\xEF\xBB\xBF"
 
 func trimLeftWhitespace(data []byte) []byte {
-	data = bytes.TrimPrefix(data, utf8BOM)
+	data = bytes.TrimPrefix(data, []byte(utf8BOM))
 	for len(data) > 0 && (data[0] == ' ' || data[0] == '\t' || data[0] == '\n' || data[0] == '\r') {
 		data = data[1:]
 	}

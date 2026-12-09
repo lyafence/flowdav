@@ -78,6 +78,11 @@ class ProxyManager(private val appContext: Context, private val configReader: Co
         }
 
         startJob?.cancel()
+        // A new start invalidates the previous tunnel verdict and probe
+        // parameters; keeping them would present stale state as current.
+        testJob?.cancel()
+        testJob = null
+        lastProbe = null
         startJob = viewModelScope.launch {
             if (!isActive) return@launch
             _state.value = _state.value.copy(
@@ -85,9 +90,15 @@ class ProxyManager(private val appContext: Context, private val configReader: Co
                 running = false,
                 sessions = 0,
                 logs = "",
-                error = ProxyState.ErrorKind.NONE
+                error = ProxyState.ErrorKind.NONE,
+                tunnel = null,
+                tunnelChecking = false
             )
 
+            // A start that raced another (tile/boot/watchdog) is not an error:
+            // the winner publishes the engine and the poll loop promotes it.
+            var alreadyStarting = false
+            var stoppedDuringStart = false
             val errorKind: ProxyState.ErrorKind = try {
                 withContext(Dispatchers.IO) {
                     try {
@@ -119,12 +130,16 @@ class ProxyManager(private val appContext: Context, private val configReader: Co
                         }
                         if (result.success) {
                             ProxyState.ErrorKind.NONE
-                        } else if (result.code == ProxyState.ErrorKind.ALREADY_RUNNING.code &&
-                            Flowdavmobile.getStatus()?.running == true
-                        ) {
-                            // Engine is already alive from a concurrent start
-                            // path (tile, boot, watchdog): treat as success;
-                            // the winner's address is the truth.
+                        } else if (result.code == ProxyState.ErrorKind.ALREADY_RUNNING.code) {
+                            // Either the engine is already up or another start
+                            // is still logging in; both are handled by the
+                            // status poll, not by showing a failure.
+                            alreadyStarting = Flowdavmobile.getStatus()?.running != true
+                            ProxyState.ErrorKind.NONE
+                        } else if (result.code == ProxyState.ErrorKind.STOPPED.code) {
+                            // Stop arrived during login: a normal stop, not a
+                            // failed start.
+                            stoppedDuringStart = true
                             ProxyState.ErrorKind.NONE
                         } else {
                             ProxyState.ErrorKind.fromCode(result.code)
@@ -141,6 +156,22 @@ class ProxyManager(private val appContext: Context, private val configReader: Co
                     Flowdavmobile.stopProxy()
                 }
                 throw e
+            }
+
+            if (stoppedDuringStart) {
+                _state.value = ProxyState(
+                    status = ProxyState.Status.STOPPED,
+                    running = false
+                )
+                return@launch
+            }
+
+            if (alreadyStarting) {
+                _state.value = _state.value.copy(
+                    status = ProxyState.Status.CONNECTING,
+                    error = ProxyState.ErrorKind.NONE
+                )
+                return@launch
             }
 
             if (!isActive) {
@@ -202,14 +233,15 @@ class ProxyManager(private val appContext: Context, private val configReader: Co
                     passwordSaved = passwordSaved
                 )
             } else {
-                // Phase 2: deferred error (see bridge.go StopAndError doc)
+                // Phase 2: deferred error (see bridge.go StopAndError doc).
+                // No code means a stop raced the start, not a failure.
                 val deferredCode = withContext(Dispatchers.IO) { Flowdavmobile.stopAndError() }
-                val code = status?.errorCode?.ifEmpty { null } ?: deferredCode.ifEmpty { null }
-                _state.value = ProxyState(
-                    status = ProxyState.Status.ERROR,
-                    error = code?.let { ProxyState.ErrorKind.fromCode(it) }
-                        ?: ProxyState.ErrorKind.FAILED_START
-                )
+                val kind = startFailureKind(status?.errorCode, deferredCode)
+                _state.value = if (kind == null) {
+                    ProxyState(status = ProxyState.Status.STOPPED, running = false)
+                } else {
+                    ProxyState(status = ProxyState.Status.ERROR, error = kind)
+                }
             }
         }
     }
@@ -264,8 +296,17 @@ class ProxyManager(private val appContext: Context, private val configReader: Co
     fun reconcile() {
         viewModelScope.launch {
             val s = withContext(Dispatchers.IO) { Flowdavmobile.getStatus() } ?: return@launch
-            if (!s.running) return@launch
             val cur = _state.value
+            if (!s.running) {
+                if (s.starting && cur.status != ProxyState.Status.CONNECTING) {
+                    _state.value = cur.copy(
+                        running = false,
+                        status = ProxyState.Status.CONNECTING,
+                        error = ProxyState.ErrorKind.NONE
+                    )
+                }
+                return@launch
+            }
             if (cur.status == ProxyState.Status.RUNNING) return@launch
             _state.value = cur.copy(
                 running = true,
@@ -382,6 +423,23 @@ class ProxyManager(private val appContext: Context, private val configReader: Co
             delay(1000)
             val s = withContext(Dispatchers.IO) { Flowdavmobile.getStatus() } ?: continue
             if (!s.running) {
+                // A start in progress is alive, not dead: killing it here
+                // cancelled legitimate starts and broke auto-reconnect.
+                if (s.starting == true) {
+                    if (_state.value.status != ProxyState.Status.CONNECTING) {
+                        _state.value = _state.value.copy(
+                            running = false,
+                            status = ProxyState.Status.CONNECTING,
+                            error = ProxyState.ErrorKind.NONE
+                        )
+                    }
+                    stableTicks = 0
+                    continue
+                }
+                if (startJob?.isActive == true) {
+                    stableTicks = 0
+                    continue
+                }
                 stableTicks = 0
                 if (reportedDead) continue
                 reportedDead = true

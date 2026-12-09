@@ -106,6 +106,11 @@ class ProxyService : Service() {
             while (isActive) {
                 delay(WATCHDOG_INTERVAL_MS)
                 val status = Flowdavmobile.getStatus() ?: continue
+                // A start in progress is alive, even past the restart budget.
+                if (status.starting == true) {
+                    attempts = 0
+                    continue
+                }
                 if (status.running == true) {
                     stableChecks++
                     if (stableChecks >= STABLE_CHECKS_TO_RESET) attempts = 0

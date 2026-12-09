@@ -85,14 +85,14 @@ func TestEncodeDecodeWithCrypto(t *testing.T) {
 		done <- true
 	}()
 
-	err := env.EncodeWithCrypto(pw, cfg)
+	err := env.encodeWithCryptoNoAAD(pw, cfg)
 	if err != nil {
 		t.Fatalf("EncodeWithCrypto failed: %v", err)
 	}
 	pw.Close()
 	<-done
 
-	decoded, err := DecodeEnvelopeWithCrypto(&buf, cfg)
+	decoded, err := decodeEnvelopeWithCryptoNoAAD(&buf, cfg)
 	if err != nil {
 		t.Fatalf("DecodeEnvelopeWithCrypto failed: %v", err)
 	}
@@ -121,7 +121,7 @@ func TestDecodeInvalidHMAC(t *testing.T) {
 
 	pr, pw := io.Pipe()
 	go func() {
-		_ = env.EncodeWithCrypto(pw, cfg)
+		_ = env.encodeWithCryptoNoAAD(pw, cfg)
 		pw.Close()
 	}()
 
@@ -136,7 +136,7 @@ func TestDecodeInvalidHMAC(t *testing.T) {
 		data[len(data)-1] ^= 0xFF
 	}
 
-	_, err := DecodeEnvelopeWithCrypto(bytes.NewReader(data), cfg)
+	_, err := decodeEnvelopeWithCryptoNoAAD(bytes.NewReader(data), cfg)
 	if err == nil {
 		t.Fatal("expected HMAC verification to fail")
 	}
@@ -157,8 +157,8 @@ func TestVersionByte(t *testing.T) {
 	}
 
 	// byte 1 must be VersionByte, not sidLen high byte
-	if data[1] != 0x01 {
-		t.Errorf("expected version byte 0x01 at offset 1, got 0x%02X", data[1])
+	if data[1] != VersionByte {
+		t.Errorf("expected version byte 0x%02X at offset 1, got 0x%02X", VersionByte, data[1])
 	}
 
 	// Roundtrip via MarshalBinary/UnmarshalBinary
@@ -180,6 +180,7 @@ func TestMarshalUnmarshal(t *testing.T) {
 	env := &Envelope{
 		SessionID:  "test-session-123",
 		Seq:        42,
+		Timestamp:  1700000000123,
 		Payload:    []byte("test payload data"),
 		TargetAddr: "127.0.0.1:8080",
 		Close:      false,
@@ -205,6 +206,9 @@ func TestMarshalUnmarshal(t *testing.T) {
 	if decoded.Seq != env.Seq {
 		t.Errorf("Seq mismatch")
 	}
+	if decoded.Timestamp != env.Timestamp {
+		t.Errorf("Timestamp mismatch: got %d, want %d", decoded.Timestamp, env.Timestamp)
+	}
 	if string(decoded.Payload) != string(env.Payload) {
 		t.Errorf("Payload mismatch")
 	}
@@ -224,7 +228,7 @@ func TestEncodeWithNilCrypto(t *testing.T) {
 		done <- err
 	}()
 
-	err := env.EncodeWithCrypto(pw, nil)
+	err := env.encodeWithCryptoNoAAD(pw, nil)
 	pw.Close()
 	if readErr := <-done; readErr != nil {
 		t.Fatalf("pipe read: %v", readErr)
@@ -250,7 +254,7 @@ func TestDecodeWithNilCrypto(t *testing.T) {
 		pw.Close()
 	}()
 
-	decoded, err := DecodeEnvelopeWithCrypto(pr, nil)
+	decoded, err := decodeEnvelopeWithCryptoNoAAD(pr, nil)
 	if err != nil {
 		t.Fatalf("DecodeEnvelopeWithCrypto with nil cfg failed: %v", err)
 	}
@@ -298,7 +302,7 @@ func TestDecodeEnvelopeWithCryptoLargeLength(t *testing.T) {
 	buf := make([]byte, 4)
 	binary.BigEndian.PutUint32(buf, 0x80000000)
 
-	_, err := DecodeEnvelopeWithCrypto(bytes.NewReader(buf), cfg)
+	_, err := decodeEnvelopeWithCryptoNoAAD(bytes.NewReader(buf), cfg)
 	if err == nil {
 		t.Fatal("expected error for oversized length header")
 	}
@@ -307,21 +311,37 @@ func TestDecodeEnvelopeWithCryptoLargeLength(t *testing.T) {
 	}
 }
 
-// TestMarshalBinaryOverflowGuard verifies that MarshalBinary handles
-// MaxMessageSize payload without overflow.
-func TestMarshalBinaryOverflowGuard(t *testing.T) {
-	payload := make([]byte, MaxMessageSize)
-	env := &Envelope{
-		SessionID:  "test",
-		Payload:    payload,
-		TargetAddr: "example.com:80",
+// TestCryptoAADBindsFrameToFile verifies a frame cannot be moved to another
+// file (e.g. a request reflected back as a response): GCM authenticates the
+// AAD, so a different filename fails to decrypt.
+func TestCryptoAADBindsFrameToFile(t *testing.T) {
+	cfg := &CryptoConfig{
+		EncKey:  bytes.Repeat([]byte{0x01}, 32),
+		HMacKey: bytes.Repeat([]byte{0x02}, 32),
 	}
-	data, err := env.MarshalBinary()
-	if err != nil {
-		t.Fatalf("MarshalBinary failed for MaxMessageSize payload: %v", err)
+	env := &Envelope{SessionID: "sess", Seq: 0, Payload: []byte("request")}
+	var buf bytes.Buffer
+	if err := env.encodeWithCrypto(&buf, cfg, nil, []byte("rABCD")); err != nil {
+		t.Fatalf("encode: %v", err)
 	}
-	if len(data) == 0 {
-		t.Fatal("expected non-empty data")
+	if _, err := decodeEnvelopeWithCrypto(bytes.NewReader(buf.Bytes()), cfg, nil, []byte("sABCD")); err == nil {
+		t.Fatal("frame decrypted under a different filename (reflection)")
+	}
+	if _, err := decodeEnvelopeWithCrypto(bytes.NewReader(buf.Bytes()), cfg, nil, []byte("rABCD")); err != nil {
+		t.Fatalf("same-context decode failed: %v", err)
+	}
+}
+
+// TestMarshalBinaryPayloadLimit verifies the live payload size check:
+// MaxMessageSize is accepted, one byte more is rejected.
+func TestMarshalBinaryPayloadLimit(t *testing.T) {
+	env := &Envelope{SessionID: "test", Payload: make([]byte, MaxMessageSize)}
+	if _, err := env.MarshalBinary(); err != nil {
+		t.Fatalf("MarshalBinary failed at MaxMessageSize: %v", err)
+	}
+	env.Payload = make([]byte, MaxMessageSize+1)
+	if _, err := env.MarshalBinary(); err == nil {
+		t.Fatal("expected error for payload over MaxMessageSize")
 	}
 }
 
@@ -346,10 +366,10 @@ func TestEncodeWithCryptoReusableGzipWriter(t *testing.T) {
 			Payload:   bytes.Repeat([]byte("A"), 1000),
 		}
 		var buf bytes.Buffer
-		if err := env.encodeWithCrypto(&buf, cfg, gw); err != nil {
+		if err := env.encodeWithCrypto(&buf, cfg, gw, nil); err != nil {
 			t.Fatalf("encode %d: %v", i, err)
 		}
-		decoded, err := DecodeEnvelopeWithCrypto(&buf, cfg)
+		decoded, err := decodeEnvelopeWithCryptoNoAAD(&buf, cfg)
 		if err != nil {
 			t.Fatalf("decode %d: %v", i, err)
 		}
@@ -368,7 +388,7 @@ func TestDecodeEnvelopeTooSmallPayload(t *testing.T) {
 	buf := make([]byte, 4)
 	binary.BigEndian.PutUint32(buf, 1)
 
-	_, err := DecodeEnvelopeWithCrypto(bytes.NewReader(buf), cfg)
+	_, err := decodeEnvelopeWithCryptoNoAAD(bytes.NewReader(buf), cfg)
 	if err == nil {
 		t.Fatal("expected error for too-small payload length")
 	}
@@ -421,10 +441,10 @@ func TestDecodeWithCryptoReusableGzipReader(t *testing.T) {
 			Payload:   payload,
 		}
 		var enc bytes.Buffer
-		if err := env.EncodeWithCrypto(&enc, cfg); err != nil {
+		if err := env.encodeWithCryptoNoAAD(&enc, cfg); err != nil {
 			t.Fatal(err)
 		}
-		decoded, err := decodeEnvelopeWithCrypto(&enc, cfg, gr)
+		decoded, err := decodeEnvelopeWithCrypto(&enc, cfg, gr, nil)
 		if err != nil {
 			t.Fatalf("decode: %v", err)
 		}
@@ -458,7 +478,7 @@ func TestDecodeEmptyPlaintextNoPanic(t *testing.T) {
 	frame = append(frame, ciphertext...)
 	frame = append(frame, mac.Sum(nil)...)
 
-	if _, err := DecodeEnvelopeWithCrypto(bytes.NewReader(frame), cfg); err == nil {
+	if _, err := decodeEnvelopeWithCryptoNoAAD(bytes.NewReader(frame), cfg); err == nil {
 		t.Fatal("expected error for empty plaintext")
 	}
 }

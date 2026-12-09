@@ -63,16 +63,13 @@ func TestSocks5ConnectAddsSession(t *testing.T) {
 		&mockBackend{},
 	})
 
-	opts, err := NewSocks5Options(Socks5Config{
+	opts := NewSocks5Options(Socks5Config{
 		ListenAddr:   "127.0.0.1:0",
 		MaxConns:     10,
 		Engine:       engine,
 		MultiBackend: mb,
 		LogFn:        func(string, ...any) {},
 	})
-	if err != nil {
-		t.Fatalf("NewSocks5Options error: %v", err)
-	}
 
 	srv := socks5.NewServer(opts...)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

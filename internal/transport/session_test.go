@@ -10,21 +10,26 @@ import (
 
 func TestEnqueueTxCtxCancellation(t *testing.T) {
 	s := NewSession("test-session")
+	// Force the backpressure path: the buffer is already over the limit, so
+	// EnqueueTxCtx has to wait and can only leave through ctx cancellation.
+	s.txBuf = make([]byte, 2*1024*1024+1)
 
-	// Create a canceled context
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	// EnqueueTx with canceled context should not block
-	_ = s.EnqueueTxCtx(ctx, []byte("test data"))
-
-	// Session should not be in a broken state
+	if err := s.EnqueueTxCtx(ctx, []byte("test data")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	// A canceled enqueue must not corrupt the session or append data.
 	s.mu.Lock()
 	closed := s.closed
+	length := len(s.txBuf)
 	s.mu.Unlock()
-
 	if closed {
 		t.Error("session should not be closed after context cancellation")
+	}
+	if length != 2*1024*1024+1 {
+		t.Errorf("canceled enqueue appended data: txBuf=%d", length)
 	}
 }
 

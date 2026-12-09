@@ -18,9 +18,10 @@ import (
 )
 
 const (
-	compressFlagNone = 0x00
-	compressFlagGzip = 0x01
-	compressMinBytes = 256 // minimum raw payload to bother compressing
+	compressFlagNone    = 0x00
+	compressFlagGzip    = 0x01
+	compressFlagPadding = 0x02 // authenticated padding frame: clean end of stream
+	compressMinBytes    = 256  // minimum raw payload to bother compressing
 )
 
 // CryptoConfig holds the AES-256-GCM encryption key and HMAC-SHA256 key.
@@ -88,9 +89,9 @@ func gzipDecompress(data []byte) ([]byte, error) {
 // encodeWithCrypto encrypts and writes the envelope to the writer.
 // If gw is non-nil, it is reused for gzip compression; otherwise a fresh
 // gzip.Writer is allocated for each compressible payload.
-// Payloads ≥256 bytes are gzip-compressed before encryption (flag byte
-// stored alongside to support backward-compatible decode).
-func (e *Envelope) encodeWithCrypto(w io.Writer, cfg *CryptoConfig, gw *gzip.Writer) error {
+// Payloads ≥256 bytes are gzip-compressed before encryption; the flag byte
+// tells the decoder whether to gunzip.
+func (e *Envelope) encodeWithCrypto(w io.Writer, cfg *CryptoConfig, gw *gzip.Writer, aad []byte) error {
 	data, err := e.MarshalBinary()
 	if err != nil {
 		return err
@@ -141,7 +142,10 @@ func (e *Envelope) encodeWithCrypto(w io.Writer, cfg *CryptoConfig, gw *gzip.Wri
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
 		return err
 	}
-	ciphertext := gcm.Seal(nonce, nonce, payload, nil)
+	// aad binds the frame to its file (direction + random name): a frame
+	// copied to another file or reflected to the other direction fails to
+	// decrypt even though the keys match.
+	ciphertext := gcm.Seal(nonce, nonce, payload, aad)
 
 	h := hmac.New(sha256.New, cfg.HMacKey)
 	h.Write(ciphertext)
@@ -162,13 +166,6 @@ func (e *Envelope) encodeWithCrypto(w io.Writer, cfg *CryptoConfig, gw *gzip.Wri
 	return nil
 }
 
-// EncodeWithCrypto encrypts and writes the envelope to the writer.
-// Payloads ≥256 bytes are gzip-compressed before encryption (flag byte
-// stored alongside to support backward-compatible decode).
-func (e *Envelope) EncodeWithCrypto(w io.Writer, cfg *CryptoConfig) error {
-	return e.encodeWithCrypto(w, cfg, nil)
-}
-
 // DefaultMaxMessageSize is the default maximum envelope payload size.
 const DefaultMaxMessageSize = 16 * 1024 * 1024
 
@@ -179,7 +176,7 @@ var MaxMessageSize = DefaultMaxMessageSize
 // decodeEnvelopeWithCrypto reads and decrypts an envelope from the reader.
 // If gr is non-nil, it is reused for gzip decompression; otherwise a fresh
 // gzip.Reader is allocated for each compressed payload.
-func decodeEnvelopeWithCrypto(r io.Reader, cfg *CryptoConfig, gr *gzip.Reader) (*Envelope, error) {
+func decodeEnvelopeWithCrypto(r io.Reader, cfg *CryptoConfig, gr *gzip.Reader, aad []byte) (*Envelope, error) {
 	if cfg == nil {
 		// No crypto: unmarshal directly from the reader
 		env := &Envelope{}
@@ -235,7 +232,7 @@ func decodeEnvelopeWithCrypto(r io.Reader, cfg *CryptoConfig, gr *gzip.Reader) (
 	}
 	nonce := ciphertext[:nonceSize]
 	ciphertext = ciphertext[nonceSize:]
-	plaintext, err := gcm.Open(nil, nonce, ciphertext, nil)
+	plaintext, err := gcm.Open(nil, nonce, ciphertext, aad)
 	if err != nil {
 		return nil, err
 	}
@@ -243,7 +240,6 @@ func decodeEnvelopeWithCrypto(r io.Reader, cfg *CryptoConfig, gr *gzip.Reader) (
 		return nil, errors.New("empty plaintext")
 	}
 
-	// Compression flag: 0x00=none, 0x01=gzip, else legacy (no flag).
 	var wire []byte
 	switch plaintext[0] {
 	case compressFlagGzip:
@@ -263,8 +259,12 @@ func decodeEnvelopeWithCrypto(r io.Reader, cfg *CryptoConfig, gr *gzip.Reader) (
 		}
 	case compressFlagNone:
 		wire = plaintext[1:]
+	case compressFlagPadding:
+		// Authenticated tail padding: the rest of the file is random bytes.
+		// Treat it as a clean end of stream instead of a decode error.
+		return nil, io.EOF
 	default:
-		wire = plaintext // old format, no flag byte
+		return nil, fmt.Errorf("unknown compression flag: 0x%02X", plaintext[0])
 	}
 
 	env := &Envelope{}
@@ -274,7 +274,74 @@ func decodeEnvelopeWithCrypto(r io.Reader, cfg *CryptoConfig, gr *gzip.Reader) (
 	return env, nil
 }
 
-// DecodeEnvelopeWithCrypto reads and decrypts an envelope from the reader.
-func DecodeEnvelopeWithCrypto(r io.Reader, cfg *CryptoConfig) (*Envelope, error) {
-	return decodeEnvelopeWithCrypto(r, cfg, nil)
+// writePaddingFrame brings the file to a bucket boundary with one authenticated
+// frame that the decoder reads as a clean io.EOF.
+func writePaddingFrame(w *bytes.Buffer, cfg *CryptoConfig, bucket, maxSize int, aad []byte) error {
+	if cfg == nil || bucket <= 0 {
+		return nil
+	}
+	cur := w.Len()
+	if cur >= maxSize {
+		return nil
+	}
+	gcm, err := cfg.getAEAD()
+	if err != nil {
+		return err
+	}
+	// length prefix + nonce + flag byte + GCM tag + HMAC
+	overhead := 4 + gcm.NonceSize() + 1 + gcm.Overhead() + sha256.Size
+
+	target := bucket - (cur % bucket)
+	var r [1]byte
+	if _, err := rand.Read(r[:]); err != nil {
+		return err
+	}
+	target += int(r[0]) // random slack breaks exact bucket alignment
+	if target < overhead {
+		// Tiny bucket: jump to the first boundary where a frame fits. Staying
+		// on a bucket multiple keeps the size hiding intact.
+		target += (overhead - target + bucket - 1) / bucket * bucket
+	}
+	if cur+target > maxSize {
+		target = maxSize - cur
+	}
+	// The decoder rejects ciphertext shorter than 32 bytes, and the ciphertext
+	// is nonce(12) + flag(1) + padLen + tag(16) = 29 + padLen: at least 3
+	// padding bytes are required for the frame to be readable at all.
+	const minPadLen = 3
+	padLen := target - overhead
+	if padLen < minPadLen {
+		need := minPadLen - padLen
+		padLen += (need + bucket - 1) / bucket * bucket
+		if cur+overhead+padLen > maxSize {
+			return nil
+		}
+	}
+
+	plaintext := make([]byte, 1+padLen)
+	plaintext[0] = compressFlagPadding
+	if _, err := rand.Read(plaintext[1:]); err != nil {
+		return err
+	}
+
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return err
+	}
+	ciphertext := gcm.Seal(nonce, nonce, plaintext, aad)
+
+	h := hmac.New(sha256.New, cfg.HMacKey)
+	h.Write(ciphertext)
+	mac := h.Sum(nil)
+
+	var lenBuf [4]byte
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(ciphertext)))
+	if _, err := w.Write(lenBuf[:]); err != nil {
+		return err
+	}
+	if _, err := w.Write(ciphertext); err != nil {
+		return err
+	}
+	_, err = w.Write(mac)
+	return err
 }

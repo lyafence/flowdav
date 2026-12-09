@@ -2,6 +2,7 @@ package transport
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -29,7 +30,6 @@ type VirtualConn struct {
 	readDeadline  time.Time
 	writeDeadline time.Time
 	deadlineMu    sync.Mutex
-	deadlineTimer *time.Timer // reusable timer for deadline enforcement
 
 	closeOnce sync.Once     // prevents double-close deadlock
 	readWake  chan struct{} // closed on Close() to unblock Read
@@ -118,22 +118,15 @@ func (v *VirtualConn) readRxChan() ([]byte, error) {
 		return nil, os.ErrDeadlineExceeded
 	}
 
-	if v.deadlineTimer == nil {
-		v.deadlineTimer = time.NewTimer(d)
-	} else {
-		v.deadlineTimer.Reset(d)
-	}
-	timer := v.deadlineTimer
 	v.deadlineMu.Unlock()
+
+	// One timer per call: concurrent Reads on the same conn must not share
+	// and reset each other's deadline timer (net.Conn allows concurrent calls).
+	timer := time.NewTimer(d)
+	defer timer.Stop()
 
 	select {
 	case data, ok := <-v.session.RxChan:
-		if !timer.Stop() {
-			select {
-			case <-timer.C:
-			default:
-			}
-		}
 		if !ok {
 			return nil, io.EOF
 		}
@@ -141,12 +134,6 @@ func (v *VirtualConn) readRxChan() ([]byte, error) {
 	case <-timer.C:
 		return nil, os.ErrDeadlineExceeded
 	case <-v.readWake:
-		if !timer.Stop() {
-			select {
-			case <-timer.C:
-			default:
-			}
-		}
 		select {
 		case data, ok := <-v.session.RxChan:
 			if ok {
@@ -176,10 +163,23 @@ func (v *VirtualConn) Write(b []byte) (n int, err error) {
 	if closed {
 		return 0, io.ErrClosedPipe
 	}
-	if err := v.session.EnqueueTxCtx(v.ctx, b); err != nil {
-		return 0, err
+
+	// Honor the write deadline while blocked on backpressure, not just before
+	// the call: EnqueueTxCtx selects on ctx.Done.
+	ctx := v.ctx
+	if !wd.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, wd)
+		defer cancel()
 	}
-	return len(b), nil
+	n, err = v.session.EnqueueTxN(ctx, b)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return n, os.ErrDeadlineExceeded
+		}
+		return n, err
+	}
+	return n, nil
 }
 
 func (v *VirtualConn) Close() error {

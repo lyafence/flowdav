@@ -10,6 +10,8 @@ import (
 	"os"
 
 	"golang.org/x/term"
+
+	"github.com/lyafence/flowdav/internal/config"
 )
 
 func prompt(label, defaultVal string) string {
@@ -45,30 +47,34 @@ func randBytes(n int) []byte {
 	return b
 }
 
-func generateConfig() []byte {
+func generateConfig() ([]byte, error) {
 	url := prompt("WebDAV URL", "https://webdav.example.com:8080")
 	login := prompt("WebDAV login", "username")
 	token := promptSecret("WebDAV token")
+	return renderConfig(url, login, token)
+}
 
-	encKey := base64.StdEncoding.EncodeToString(randBytes(32))
-	hmacKey := base64.StdEncoding.EncodeToString(randBytes(32))
-
-	cfg := map[string]any{
-		"listen_addr": "127.0.0.1:1080",
-		"webdav": map[string]any{
-			"url":       url,
-			"login":     login,
-			"token":     token,
-			"base_path": "data_sync",
+// renderConfig builds the generated config from the AppConfig schema and
+// validates it, so -g cannot emit a file the loader would reject.
+func renderConfig(url, login, token string) ([]byte, error) {
+	cfg := &config.AppConfig{
+		ListenAddr: "127.0.0.1:1080",
+		WebDAV: &config.WebDAVConfig{
+			URL:      url,
+			Login:    login,
+			Token:    token,
+			BasePath: "data_sync",
 		},
-		"enc_key":  encKey,
-		"hmac_key": hmacKey,
+		EncKey:  base64.StdEncoding.EncodeToString(randBytes(32)),
+		HMacKey: base64.StdEncoding.EncodeToString(randBytes(32)),
 	}
 
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
+		return nil, err
 	}
-	return data
+	if _, err := config.ParseAppConfig(data); err != nil {
+		return nil, err
+	}
+	return data, nil
 }

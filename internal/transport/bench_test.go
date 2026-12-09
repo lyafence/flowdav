@@ -90,7 +90,7 @@ func BenchmarkEncodeWithCrypto(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				buf.Reset()
-				if err := env.EncodeWithCrypto(&buf, benchCfg); err != nil {
+				if err := env.encodeWithCryptoNoAAD(&buf, benchCfg); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -107,7 +107,7 @@ func BenchmarkDecodeWithCrypto(b *testing.B) {
 	for _, size := range sizes {
 		env := makeEnvelope(size)
 		var buf bytes.Buffer
-		if err := env.EncodeWithCrypto(&buf, benchCfg); err != nil {
+		if err := env.encodeWithCryptoNoAAD(&buf, benchCfg); err != nil {
 			b.Fatal(err)
 		}
 		data := buf.Bytes()
@@ -115,7 +115,7 @@ func BenchmarkDecodeWithCrypto(b *testing.B) {
 			var lastEnv *Envelope
 			for i := 0; i < b.N; i++ {
 				r := bytes.NewReader(data)
-				decoded, err := DecodeEnvelopeWithCrypto(r, benchCfg)
+				decoded, err := decodeEnvelopeWithCryptoNoAAD(r, benchCfg)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -146,7 +146,7 @@ func BenchmarkEncodeWithCryptoReusableWriter(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				buf.Reset()
-				if err := env.encodeWithCrypto(&buf, benchCfg, gw); err != nil {
+				if err := env.encodeWithCrypto(&buf, benchCfg, gw, nil); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -175,7 +175,7 @@ func BenchmarkDecodeWithCryptoReusableReader(b *testing.B) {
 	for _, size := range sizes {
 		env := makeEnvelope(size)
 		var buf bytes.Buffer
-		if err := env.EncodeWithCrypto(&buf, benchCfg); err != nil {
+		if err := env.encodeWithCryptoNoAAD(&buf, benchCfg); err != nil {
 			b.Fatal(err)
 		}
 		data := buf.Bytes()
@@ -183,7 +183,7 @@ func BenchmarkDecodeWithCryptoReusableReader(b *testing.B) {
 			var lastEnv *Envelope
 			for i := 0; i < b.N; i++ {
 				r := bytes.NewReader(data)
-				decoded, err := decodeEnvelopeWithCrypto(r, benchCfg, gr)
+				decoded, err := decodeEnvelopeWithCrypto(r, benchCfg, gr, nil)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -249,10 +249,10 @@ func BenchmarkFullRoundtrip(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				wireBuf.Reset()
-				if err := env.EncodeWithCrypto(&wireBuf, benchCfg); err != nil {
+				if err := env.encodeWithCryptoNoAAD(&wireBuf, benchCfg); err != nil {
 					b.Fatal(err)
 				}
-				decoded, err := DecodeEnvelopeWithCrypto(&wireBuf, benchCfg)
+				decoded, err := decodeEnvelopeWithCryptoNoAAD(&wireBuf, benchCfg)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -463,7 +463,7 @@ func BenchmarkPoolDecodeLoop(b *testing.B) {
 			for i := 0; i < cfg.envelopes; i++ {
 				env := makeEnvelope(cfg.payloadSize)
 				env.Seq = uint64(i)
-				if err := env.EncodeWithCrypto(&buf, benchCfg); err != nil {
+				if err := env.encodeWithCryptoNoAAD(&buf, benchCfg); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -511,7 +511,7 @@ func BenchmarkPoolDecodeLoop(b *testing.B) {
 					b.Fatal(err)
 				}
 				for {
-					decodedEnv, dErr := decodeEnvelopeWithCrypto(rc, benchCfg, gr)
+					decodedEnv, dErr := decodeEnvelopeWithCrypto(rc, benchCfg, gr, nil)
 					if dErr != nil {
 						break
 					}

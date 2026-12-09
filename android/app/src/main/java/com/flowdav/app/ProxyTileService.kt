@@ -36,13 +36,14 @@ class ProxyTileService : TileService() {
 
     override fun onClick() {
         scope.launch {
-            val running = Flowdavmobile.getStatus()?.running == true
+            val status = Flowdavmobile.getStatus()
+            val active = isProxyActive(status?.running == true, status?.starting == true)
             withContext(Dispatchers.Main) {
                 when {
                     // Stop lands asynchronously; flip first, the next
                     // onStartListening (or requestRefresh from the service)
                     // corrects it.
-                    running -> {
+                    active -> {
                         setTileNow(Tile.STATE_INACTIVE)
                         stopService(Intent(this@ProxyTileService, ProxyService::class.java))
                     }
@@ -92,8 +93,9 @@ class ProxyTileService : TileService() {
 
     /** Reads the bridge status off-main, then applies the state. */
     private suspend fun refresh() {
-        val running = Flowdavmobile.getStatus()?.running == true
-        setTileNow(if (running) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE)
+        val status = Flowdavmobile.getStatus()
+        val active = isProxyActive(status?.running == true, status?.starting == true)
+        setTileNow(if (active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE)
     }
 
     private fun setTileNow(state: Int) {

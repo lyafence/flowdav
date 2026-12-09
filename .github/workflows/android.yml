@@ -32,7 +32,7 @@ jobs:
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.3'
+          go-version-file: go.mod
           cache: true
 
       - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
@@ -62,7 +62,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/flowdav
-          key: ${{ runner.os }}-ktlint
+          key: ${{ runner.os }}-ktlint-${{ hashFiles('Makefile') }}
 
       - name: Kotlin lint (ktlint)
         run: make lint-kotlin

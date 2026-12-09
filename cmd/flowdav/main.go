@@ -144,7 +144,7 @@ func runClient(configPath, password, logLevel string, askInteractive bool) {
 		logger.SetLevel(logLevel)
 	}
 
-	backend, multiBackend, err := storage.NewBackendFromConfig(appCfg.WebDAV, appCfg.TLSFingerprint)
+	backend, multiBackend, err := storage.NewBackendFromConfig(ctx, appCfg.WebDAV, appCfg.TLSFingerprint)
 	if err != nil {
 		log.Fatalf("Failed to init WebDAV storage: %v", err)
 	}
@@ -156,35 +156,13 @@ func runClient(configPath, password, logLevel string, askInteractive bool) {
 	engine := transport.NewEngine(backend, true, cryptoCfg)
 	transport.ApplyConfigToEngine(appCfg, engine)
 
-	engine.Start(ctx)
-
 	engine.OnSessionEnd = func(sessionID string) {
 		logger.Info("Client session %s ended", sessionID)
 	}
+	engine.Start(ctx)
 
-	if appCfg.HealthPort != "" {
-		mux := http.ServeMux{}
-		mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(engine.Stats())
-		})
-		ln, err := net.Listen("tcp", appCfg.HealthPort)
-		if err != nil {
-			logger.Info("Health server failed to listen on %s: %v", appCfg.HealthPort, err)
-		} else {
-			logger.Info("Health server listening on %s", appCfg.HealthPort)
-			defer ln.Close()
-			go func() {
-				srv := &http.Server{
-					Handler:      &mux,
-					ReadTimeout:  5 * time.Second,
-					WriteTimeout: 5 * time.Second,
-				}
-				if err := srv.Serve(ln); err != nil && !errors.Is(err, net.ErrClosed) {
-					logger.Info("Health server error: %v", err)
-				}
-			}()
-		}
+	if ln := startHealthServer(appCfg.HealthPort, engine); ln != nil {
+		defer ln.Close()
 	}
 
 	listenAddr := appCfg.ListenAddr
@@ -192,7 +170,7 @@ func runClient(configPath, password, logLevel string, askInteractive bool) {
 		listenAddr = "127.0.0.1:1080"
 	}
 
-	serverOpts, err := transport.NewSocks5Options(transport.Socks5Config{
+	serverOpts := transport.NewSocks5Options(transport.Socks5Config{
 		ListenAddr:   listenAddr,
 		User:         appCfg.SOCKS5User,
 		Pass:         appCfg.SOCKS5Pass,
@@ -200,9 +178,6 @@ func runClient(configPath, password, logLevel string, askInteractive bool) {
 		Engine:       engine,
 		MultiBackend: multiBackend,
 	})
-	if err != nil {
-		log.Fatalf("Failed to create SOCKS5 options: %v", err)
-	}
 
 	server := socks5.NewServer(serverOpts...)
 
@@ -266,7 +241,7 @@ func runServer(configPath, password, logLevel string, askInteractive bool) {
 		logger.SetLevel(logLevel)
 	}
 
-	backend, _, err := storage.NewBackendFromConfig(appCfg.WebDAV, appCfg.TLSFingerprint)
+	backend, _, err := storage.NewBackendFromConfig(ctx, appCfg.WebDAV, appCfg.TLSFingerprint)
 	if err != nil {
 		log.Fatalf("Failed to init WebDAV storage: %v", err)
 	}
@@ -279,39 +254,30 @@ func runServer(configPath, password, logLevel string, askInteractive bool) {
 	transport.ApplyConfigToEngine(appCfg, engine)
 
 	var serverWg sync.WaitGroup
+	var serverMu sync.Mutex
+	stopping := false
 
 	engine.OnNewSession = func(sessionID, targetAddr string, session *transport.Session) {
-		logger.Info("Server received new session %s destined for %s", sessionID, targetAddr)
+		// Add must never race Wait: shutdown sets stopping under serverMu
+		// before waiting, so a worker that discovers a session concurrently
+		// either registers before Wait starts or is refused here.
+		serverMu.Lock()
+		if stopping {
+			serverMu.Unlock()
+			session.Close()
+			return
+		}
 		serverWg.Add(1)
+		serverMu.Unlock()
+		logger.Info("Server received new session %s destined for %s", sessionID, targetAddr)
 		go handleServerConn(ctx, &serverWg, sessionID, targetAddr, session)
 	}
 
 	engine.Start(ctx)
 	logger.Info("Engine started, waiting for signal...")
 
-	if appCfg.HealthPort != "" {
-		mux := http.ServeMux{}
-		mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(engine.Stats())
-		})
-		ln, err := net.Listen("tcp", appCfg.HealthPort)
-		if err != nil {
-			logger.Info("Health server failed to listen on %s: %v", appCfg.HealthPort, err)
-		} else {
-			logger.Info("Health server listening on %s", appCfg.HealthPort)
-			defer ln.Close()
-			go func() {
-				srv := &http.Server{
-					Handler:      &mux,
-					ReadTimeout:  5 * time.Second,
-					WriteTimeout: 5 * time.Second,
-				}
-				if err := srv.Serve(ln); err != nil && !errors.Is(err, net.ErrClosed) {
-					logger.Info("Health server error: %v", err)
-				}
-			}()
-		}
+	if ln := startHealthServer(appCfg.HealthPort, engine); ln != nil {
+		defer ln.Close()
 	}
 
 	sigCh := make(chan os.Signal, 1)
@@ -319,6 +285,9 @@ func runServer(configPath, password, logLevel string, askInteractive bool) {
 	<-sigCh
 	logger.Info("Shutting down server...")
 
+	serverMu.Lock()
+	stopping = true
+	serverMu.Unlock()
 	cancel()
 	serverWg.Wait()
 
@@ -464,6 +433,37 @@ func handleServerConn(ctx context.Context, wg *sync.WaitGroup, sessionID, target
 	closeConn()
 }
 
+// startHealthServer starts the optional loopback-only /health endpoint shared
+// by both roles. It returns the listener (for the caller to close) or nil when
+// the port is not configured or could not be bound.
+func startHealthServer(addr string, engine *transport.Engine) net.Listener {
+	if addr == "" {
+		return nil
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(engine.Stats())
+	})
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		logger.Info("Health server failed to listen on %s: %v", addr, err)
+		return nil
+	}
+	logger.Info("Health server listening on %s", addr)
+	go func() {
+		srv := &http.Server{
+			Handler:      mux,
+			ReadTimeout:  5 * time.Second,
+			WriteTimeout: 5 * time.Second,
+		}
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, net.ErrClosed) {
+			logger.Info("Health server error: %v", err)
+		}
+	}()
+	return ln
+}
+
 func runEncrypt(configPath, password string, removeSource, qrMode bool) {
 	if password == "" {
 		fmt.Print("Master password: ")
@@ -537,7 +537,10 @@ func writeFile0600(path string, data []byte) error {
 }
 
 func runGen(configPath string) {
-	data := generateConfig()
+	data, err := generateConfig()
+	if err != nil {
+		log.Fatalf("failed to generate config: %v", err)
+	}
 	if err := writeFile0600(configPath, data); err != nil {
 		log.Fatalf("failed to write config: %v", err)
 	}
@@ -555,7 +558,10 @@ func runGenAndEncrypt(configPath, password string, qrMode bool) {
 		password = string(pass)
 	}
 
-	data := generateConfig()
+	data, err := generateConfig()
+	if err != nil {
+		log.Fatalf("failed to generate config: %v", err)
+	}
 
 	encrypted, err := config.EncryptConfig(data, password)
 	if err != nil {

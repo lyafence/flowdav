@@ -104,8 +104,9 @@
                 android:layout_height="wrap_content"
                 android:layout_marginStart="32dp"
                 android:layout_marginTop="2dp"
+                android:accessibilityLiveRegion="polite"
                 android:ellipsize="end"
-                android:maxLines="2"
+                android:maxLines="4"
                 android:textAppearance="?attr/textAppearanceBodyMedium"
                 android:textColor="?attr/colorOnSurfaceVariant"
                 android:visibility="gone" />
@@ -551,11 +552,16 @@
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
+                        android:clickable="true"
                         android:ellipsize="middle"
+                        android:focusable="true"
                         android:fontFamily="monospace"
+                        android:gravity="center_vertical"
                         android:maxLines="1"
+                        android:minHeight="@dimen/touch_target_min"
                         android:textAppearance="?attr/textAppearanceTitleMedium"
-                        android:textColor="?attr/colorOnSurface" />
+                        android:textColor="?attr/colorOnSurface"
+                        android:tooltipText="@string/copy_address" />
 
                     <ImageButton
                         android:id="@+id/copyAddrButton"
@@ -716,6 +722,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginBottom="8dp"
+            android:accessibilityLiveRegion="polite"
             android:gravity="center"
             android:textAppearance="?attr/textAppearanceBodyMedium"
             android:textColor="?attr/colorOnSurfaceVariant"

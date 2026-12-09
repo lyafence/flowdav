@@ -25,7 +25,7 @@ type Socks5Config struct {
 	LogFn        func(format string, args ...any)
 }
 
-func NewSocks5Options(cfg Socks5Config) ([]socks5.Option, error) {
+func NewSocks5Options(cfg Socks5Config) []socks5.Option {
 	if cfg.MaxConns <= 0 {
 		cfg.MaxConns = 100
 	}
@@ -106,7 +106,7 @@ func NewSocks5Options(cfg Socks5Config) ([]socks5.Option, error) {
 		logMsg("SOCKS5 running without authentication", cfg.LogFn)
 	}
 
-	return opts, nil
+	return opts
 }
 
 func logMsg(msg string, logFn func(string, ...any), args ...any) {

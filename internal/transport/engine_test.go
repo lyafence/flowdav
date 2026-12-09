@@ -106,8 +106,8 @@ func TestFlushAllRespectsStopCh(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	engine.Start(ctx)
-	// Do not start upload workers from exiting; instead fill the channel.
+	// No engine.Start: upload workers would drain the channel and the test
+	// would pass without the stopCh branch ever being taken.
 	for i := 0; i < cap(engine.uploadJobs); i++ {
 		engine.uploadJobs <- uploadJob{filename: fmt.Sprintf("filler-%d", i)}
 	}
@@ -287,6 +287,95 @@ func TestEngineDrain(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+func TestEnqueueGraceBoundedByDeadline(t *testing.T) {
+	if got := enqueueGrace(context.Background(), 5*time.Second); got != 5*time.Second {
+		t.Fatalf("no deadline: got %v, want 5s", got)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if got := enqueueGrace(ctx, 5*time.Second); got <= 0 || got > 2*time.Second {
+		t.Fatalf("2s deadline: got %v, want (0, 2s]", got)
+	}
+
+	expired, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancelExpired()
+	if got := enqueueGrace(expired, 5*time.Second); got != 0 {
+		t.Fatalf("expired deadline: got %v, want 0", got)
+	}
+
+	long, cancelLong := context.WithTimeout(context.Background(), time.Minute)
+	defer cancelLong()
+	if got := enqueueGrace(long, 5*time.Second); got != 5*time.Second {
+		t.Fatalf("long deadline: got %v, want 5s", got)
+	}
+}
+
+// TestDrainWaitsForInFlightFlush pins the shutdown contract: Drain checks for
+// pending data under flushMu, so bytes already extracted by a concurrent
+// flushAll cannot look "already delivered" and then be orphaned by Stop.
+func TestDrainWaitsForInFlightFlush(t *testing.T) {
+	backend := &dataTrackingBackend{}
+	engine := NewEngine(backend, true, nil)
+	engine.SetFlushRate(3600000) // no spontaneous flush ticks
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	engine.Start(ctx)
+	defer engine.Stop()
+
+	session := NewSession("inflight-flush")
+	session.mu.Lock()
+	session.txBuf = []byte("inflight payload")
+	session.mu.Unlock()
+	engine.AddSession(session)
+
+	extracted := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseFlush := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseFlush()
+	producerDone := make(chan struct{})
+	go func() {
+		defer close(producerDone)
+		engine.flushMu.Lock()
+		// Simulate flushAll: payload is taken out of the session, but the
+		// upload job is not queued yet.
+		_, _, _, _ = session.ExtractTxBatch(true)
+		close(extracted)
+		<-release
+		engine.uploadPending.Add(1)
+		engine.uploadJobs <- uploadJob{filename: "inflight", data: []byte("inflight payload")}
+		engine.flushMu.Unlock()
+	}()
+	<-extracted
+
+	drainDone := make(chan error, 1)
+	go func() {
+		dctx, cancelDrain := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancelDrain()
+		drainDone <- engine.Drain(dctx)
+	}()
+
+	select {
+	case err := <-drainDone:
+		t.Fatalf("Drain returned before the in-flight flush completed: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	releaseFlush()
+
+	select {
+	case err := <-drainDone:
+		if err != nil {
+			t.Fatalf("Drain failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Drain did not finish after the flush completed")
+	}
+	<-producerDone
 }
 
 // TestEngineDrainTimeout verifies Drain returns ctx.Err() when data cannot
@@ -598,34 +687,237 @@ func TestFlushAllDataIntegrity(t *testing.T) {
 	}
 }
 
-func TestPadFile(t *testing.T) {
-	tests := []struct {
-		name       string
-		bufLen     int
-		bucket     int
-		maxSize    int
-		wantMinLen int // buf.Len() after padFile must be >= this
-	}{
-		{"less than bucket", 100, 256, 65536, 256},
-		{"exact bucket", 256, 256, 65536, 256},
-		{"one over bucket", 257, 256, 65536, 512},
-		{"near max", 64000, 256, 65536, 64000}, // padding capped by maxSize
-		{"at max", 65536, 256, 65536, 65536},
-		{"over max", 66000, 256, 65536, 66000}, // already over maxSize, no padding
+// ctxAwareBackend fails storage calls as soon as the context is canceled,
+// like the real WebDAV backend (http.NewRequestWithContext).
+type ctxAwareBackend struct {
+	mockBackend
+	uploadedBytes int
+}
+
+func (m *ctxAwareBackend) Upload(ctx context.Context, _ string, r io.Reader) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var buf bytes.Buffer
-			buf.Write(make([]byte, tt.bufLen))
-			padFile(&buf, tt.bucket, tt.maxSize)
-			if buf.Len() < tt.wantMinLen {
-				t.Errorf("padFile: buf.Len()=%d < wantMinLen=%d", buf.Len(), tt.wantMinLen)
+	b, _ := io.ReadAll(r)
+	m.uploadedBytes += len(b)
+	return nil
+}
+
+func (m *ctxAwareBackend) UploadByIndex(ctx context.Context, name string, r io.Reader, _ uint8) error {
+	return m.Upload(ctx, name, r)
+}
+
+func (m *ctxAwareBackend) UploadAny(ctx context.Context, name string, r io.Reader) (uint8, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	return 0, m.Upload(ctx, name, r)
+}
+
+// TestDrainUploadsAfterContextCancel pins the shutdown contract: the engine
+// context is canceled before Drain runs, but Drain must still upload the tx
+// tail and must not report success while nothing was written.
+func TestDrainUploadsAfterContextCancel(t *testing.T) {
+	be := &ctxAwareBackend{}
+	engine := NewEngine(be, true, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	engine.Start(ctx)
+
+	s := NewSession("sess-drain")
+	engine.AddSession(s)
+	if err := s.EnqueueTxCtx(context.Background(), []byte("tail-data")); err != nil {
+		t.Fatalf("EnqueueTxCtx: %v", err)
+	}
+
+	cancel()
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelDrain()
+	if err := engine.Drain(drainCtx); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+	engine.Stop()
+
+	if be.uploadedBytes == 0 {
+		t.Fatalf("Drain reported success but uploaded nothing")
+	}
+}
+
+// TestPaddingFrameTinyBuckets verifies every produced padding frame is a
+// readable frame (clean io.EOF), including buckets smaller than the overhead.
+func TestPaddingFrameTinyBuckets(t *testing.T) {
+	cfg := &CryptoConfig{
+		EncKey:  bytes.Repeat([]byte{0x01}, 32),
+		HMacKey: bytes.Repeat([]byte{0x02}, 32),
+	}
+	for bucket := 1; bucket <= 128; bucket++ {
+		var buf bytes.Buffer
+		if err := writePaddingFrame(&buf, cfg, bucket, 1<<20, nil); err != nil {
+			t.Fatalf("bucket %d: %v", bucket, err)
+		}
+		if buf.Len() > 1<<20 {
+			t.Fatalf("bucket %d: size %d exceeds max", bucket, buf.Len())
+		}
+		if buf.Len() > 0 {
+			if _, err := decodeEnvelopeWithCrypto(&buf, cfg, nil, nil); err != io.EOF {
+				t.Fatalf("bucket %d: padding frame is not a clean end of stream: %v", bucket, err)
 			}
-			// Only check maxSize when the input was under it (padding can't shrink)
-			if tt.bufLen <= tt.maxSize && buf.Len() > tt.maxSize {
-				t.Errorf("padFile: buf.Len()=%d > maxSize=%d", buf.Len(), tt.maxSize)
-			}
-		})
+		}
+	}
+}
+
+// TestProcessRxSerializesDelivery pins the ordering guarantee: a second
+// ProcessRx must not commit a later sequence while the first is still
+// delivering, otherwise RxChan can receive N+1 before N.
+func TestProcessRxSerializesDelivery(t *testing.T) {
+	s := NewSession("sess-order")
+	// Fill the channel so the first delivery blocks while it holds processMu.
+	capChan := cap(s.RxChan)
+	for i := 0; i < capChan; i++ {
+		s.RxChan <- []byte("filler")
+	}
+
+	done := make(chan struct{})
+	go func() {
+		s.ProcessRx(&Envelope{SessionID: s.ID, Seq: 0, Payload: []byte("A")})
+		close(done)
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		s.mu.Lock()
+		seq := s.rxSeq
+		s.mu.Unlock()
+		if seq == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("seq 0 was not committed")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	second := make(chan struct{})
+	go func() {
+		s.ProcessRx(&Envelope{SessionID: s.ID, Seq: 1, Payload: []byte("B")})
+		close(second)
+	}()
+
+	// While seq 0 is blocked on the full channel, seq 1 must not commit.
+	time.Sleep(50 * time.Millisecond)
+	s.mu.Lock()
+	seq := s.rxSeq
+	s.mu.Unlock()
+	if seq != 1 {
+		t.Fatalf("concurrent ProcessRx bypassed serialization: rxSeq=%d, want 1", seq)
+	}
+
+	// Unblock seq 0, then drain the fillers it queued behind: A must come
+	// before B because the channel is FIFO and seq 0 holds processMu.
+	for i := 0; i < capChan; i++ {
+		if got := <-s.RxChan; string(got) != "filler" {
+			t.Fatalf("unexpected fifo head %q", got)
+		}
+	}
+	if got := <-s.RxChan; string(got) != "A" {
+		t.Fatalf("first delivered payload = %q, want A", got)
+	}
+	select {
+	case <-second:
+	case <-time.After(5 * time.Second):
+		t.Fatal("second ProcessRx did not finish after unblocking")
+	}
+	if got := <-s.RxChan; string(got) != "B" {
+		t.Fatalf("second delivered payload = %q, want B", got)
+	}
+	<-done
+}
+
+// TestPaddingFrameWithoutCrypto: without encryption there is no frame to
+// authenticate, so padding is a no-op.
+func TestPaddingFrameWithoutCrypto(t *testing.T) {
+	var buf bytes.Buffer
+	buf.WriteString("payload")
+	if err := writePaddingFrame(&buf, nil, 4096, 1<<20, nil); err != nil {
+		t.Fatalf("writePaddingFrame(nil cfg): %v", err)
+	}
+	if got := buf.String(); got != "payload" {
+		t.Errorf("padding must not touch the buffer without crypto, got %q", got)
+	}
+}
+
+func TestAcceptsTimestamp(t *testing.T) {
+	now := uint64(time.Now().UnixMilli())
+	if !acceptsTimestamp(now) {
+		t.Error("fresh timestamp rejected")
+	}
+	if acceptsTimestamp(uint64(time.Now().Add(-time.Hour).UnixMilli())) {
+		t.Error("stale timestamp accepted (replay)")
+	}
+	if acceptsTimestamp(uint64(time.Now().Add(time.Hour).UnixMilli())) {
+		t.Error("far-future timestamp accepted")
+	}
+	if !acceptsTimestamp(0) {
+		t.Error("unset timestamp must be accepted (tests/legacy)")
+	}
+}
+
+func TestPaddingFrameDecodesCleanly(t *testing.T) {
+	cfg := &CryptoConfig{
+		EncKey:  bytes.Repeat([]byte{0x01}, 32),
+		HMacKey: bytes.Repeat([]byte{0x02}, 32),
+	}
+	aad := []byte("rTESTPADDING")
+	var buf bytes.Buffer
+	env := Envelope{SessionID: "sess", Seq: 7, Payload: []byte("payload")}
+	if err := env.encodeWithCrypto(&buf, cfg, nil, aad); err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	before := buf.Len()
+	if err := writePaddingFrame(&buf, cfg, 4096, 1<<20, aad); err != nil {
+		t.Fatalf("writePaddingFrame: %v", err)
+	}
+	if buf.Len() <= before {
+		t.Fatalf("padding frame not written: %d -> %d", before, buf.Len())
+	}
+
+	got, err := decodeEnvelopeWithCrypto(&buf, cfg, nil, aad)
+	if err != nil {
+		t.Fatalf("decode envelope: %v", err)
+	}
+	if got.Seq != env.Seq || string(got.Payload) != "payload" {
+		t.Errorf("decoded envelope = seq %d payload %q", got.Seq, got.Payload)
+	}
+	// The padding frame must terminate the stream as a clean EOF, not as a
+	// decode error that makes processDownload retry the file.
+	if _, err := decodeEnvelopeWithCrypto(&buf, cfg, nil, aad); err != io.EOF {
+		t.Fatalf("padding frame must end the stream cleanly, got err=%v", err)
+	}
+}
+
+func TestPaddingFrameRespectsMaxSize(t *testing.T) {
+	cfg := &CryptoConfig{
+		EncKey:  bytes.Repeat([]byte{0x01}, 32),
+		HMacKey: bytes.Repeat([]byte{0x02}, 32),
+	}
+	var buf bytes.Buffer
+	buf.Write(make([]byte, 65000))
+	if err := writePaddingFrame(&buf, cfg, 4096, 65536, nil); err != nil {
+		t.Fatalf("writePaddingFrame: %v", err)
+	}
+	if buf.Len() <= 65000 {
+		t.Errorf("no padding frame written: %d", buf.Len())
+	}
+	if buf.Len() > 65536 {
+		t.Errorf("buf.Len()=%d > maxSize=65536", buf.Len())
+	}
+
+	var full bytes.Buffer
+	full.Write(make([]byte, 65536))
+	if err := writePaddingFrame(&full, cfg, 4096, 65536, nil); err != nil {
+		t.Fatalf("writePaddingFrame at max: %v", err)
+	}
+	if full.Len() != 65536 {
+		t.Errorf("padding beyond max: got %d, want 65536", full.Len())
 	}
 }
 

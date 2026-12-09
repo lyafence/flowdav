@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/lyafence/flowdav/internal/config"
 )
 
 // TestImportQRURI verifies the flowdav:// import URI round-trips encrypted
@@ -108,24 +110,27 @@ func TestREADMEFlagOrder(t *testing.T) {
 		}
 	}
 
+examples:
 	for _, ex := range examples {
 		cmd := ex.cmd
 		if at := strings.Index(cmd, " #"); at >= 0 {
 			cmd = cmd[:at]
 		}
-		toks := strings.Fields(strings.TrimPrefix(cmd, "./flowdav"))
+		// Strip both "./flowdav" and "flowdav" (inline spans omit the "./").
+		cmd = strings.TrimPrefix(cmd, "./")
+		toks := strings.Fields(strings.TrimPrefix(cmd, "flowdav"))
 
 		for i := 0; i < len(toks); i++ {
 			switch {
 			case pathFlags[toks[i]]:
 				if i+1 >= len(toks) {
 					t.Errorf("README:%d: %s needs a config path", ex.line, toks[i])
-					return
+					continue examples
 				}
 				if i+1 != len(toks)-1 {
 					t.Errorf("README:%d: %q after the config path %q is silently dropped: %s", ex.line, toks[i+2], toks[i+1], ex.raw)
 				}
-				return
+				continue examples
 			case argFlags[toks[i]]:
 				i++ // argument value; keep walking
 			case strings.HasPrefix(toks[i], "-"):
@@ -134,8 +139,38 @@ func TestREADMEFlagOrder(t *testing.T) {
 				if i != len(toks)-1 {
 					t.Errorf("README:%d: flag %q after the config path %q is silently dropped: %s", ex.line, toks[i+1], toks[i], ex.raw)
 				}
-				return
+				continue examples
 			}
 		}
+	}
+}
+
+// TestRenderConfigProducesLoadableConfig pins that -g writes a config the
+// loader accepts, instead of a hand-rolled map that can drift from AppConfig.
+func TestRenderConfigProducesLoadableConfig(t *testing.T) {
+	data, err := renderConfig("https://dav.example.com", "user", "token")
+	if err != nil {
+		t.Fatalf("renderConfig: %v", err)
+	}
+	cfg, err := config.ParseAppConfig(data)
+	if err != nil {
+		t.Fatalf("generated config does not load: %v", err)
+	}
+	if cfg.WebDAV.URL != "https://dav.example.com" || cfg.WebDAV.Login != "user" || cfg.WebDAV.Token != "token" {
+		t.Fatalf("unexpected webdav block: %+v", cfg.WebDAV)
+	}
+	if cfg.ListenAddr != "127.0.0.1:1080" || cfg.WebDAV.BasePath != "data_sync" {
+		t.Fatalf("unexpected defaults: listen=%q base_path=%q", cfg.ListenAddr, cfg.WebDAV.BasePath)
+	}
+	if len(cfg.EncKeyDecoded) != 32 || len(cfg.HMacKeyDecoded) != 32 {
+		t.Fatalf("keys did not decode: %d/%d bytes", len(cfg.EncKeyDecoded), len(cfg.HMacKeyDecoded))
+	}
+}
+
+// TestRenderConfigRejectsInvalidInput: -g used to write whatever the prompts
+// returned, so an empty URL produced a config that could never load.
+func TestRenderConfigRejectsInvalidInput(t *testing.T) {
+	if _, err := renderConfig("", "user", "token"); err == nil {
+		t.Fatal("empty WebDAV URL must be rejected before the file is written")
 	}
 }

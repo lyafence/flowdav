@@ -22,6 +22,9 @@ func TestApplyConfigRefreshRateSetsBasePoll(t *testing.T) {
 	if e.minPollInterval != time.Second {
 		t.Fatalf("explicit MinPollMs must win, got %v", e.minPollInterval)
 	}
+	if e.pollTicker != time.Second {
+		t.Fatalf("explicit MinPollMs must also set the base poll, got %v", e.pollTicker)
+	}
 }
 
 func TestApplyConfigResetsStickyGlobals(t *testing.T) {

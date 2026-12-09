@@ -47,18 +47,20 @@ type Session struct {
 	rxQueueBytes int // total payload bytes in rxQueue; checked alongside MaxRxQueueSize
 	lastActivity time.Time
 	closed       bool
-	rxClosed     bool // Safely tracks if RxChan was successfully closed
+	rxClosed     bool // set once RxChan is closed
 	rxDoneOnce   sync.Once
 	rxChanOnce   sync.Once
 	rxSendMu     sync.RWMutex  // readers of the RX send path; Close takes write lock
 	rxDone       chan struct{} // Closed before RxChan; select on this to stop senders
-	TargetAddr   string
+	// processMu serializes commit + delivery in ProcessRx, otherwise two
+	// workers can send seq N+1 before N. Lock order: processMu → mu → rxSendMu.
+	processMu  sync.Mutex
+	TargetAddr string
 
-	// Backpressure: blocked when txBuf is too large
-	// txWait is a channel closed to wake up waiters; replaced after each wakeup.
+	// txWait is closed to wake blocked EnqueueTx callers; replaced each wakeup.
 	txWait chan struct{}
 
-	// App channel for receiving data downloaded from remote
+	// RxChan carries payloads from the remote side to the app.
 	RxChan chan []byte
 
 	// BackendIdx is the index of the WebDAV backend assigned to this session.
@@ -99,8 +101,12 @@ func (s *Session) ReassignBackend(numBackends int) bool {
 		s.mu.Unlock()
 		return true
 	}
-	logger.Warn("Session %s: could not draw a new backend index, keeping %d", s.ID, current)
-	return false
+	// Repeated draws (or a crypto/rand failure) must not leave the session on
+	// the backend that asked it to move.
+	s.mu.Lock()
+	s.BackendIdx = uint8((current + 1) % numBackends)
+	s.mu.Unlock()
+	return true
 }
 
 func NewSession(id string) *Session {
@@ -158,11 +164,40 @@ func (s *Session) EnqueueTx(ctx context.Context, data []byte) {
 // reporting success after a silent drop makes the peer believe the bytes
 // were delivered.
 func (s *Session) EnqueueTxCtx(ctx context.Context, data []byte) error {
+	_, err := s.EnqueueTxN(ctx, data)
+	return err
+}
+
+// EnqueueTxN is EnqueueTxCtx that also reports how many bytes were queued.
+// Forwarding callers must use the count on partial failure, or the peer
+// resends bytes that were already accepted.
+func (s *Session) EnqueueTxN(ctx context.Context, data []byte) (int, error) {
+	if len(data) == 0 {
+		return 0, s.enqueueTxChunk(ctx, nil)
+	}
+	// Chunk at the limit: one oversized write would never fit and wait forever.
+	written := 0
+	for written < len(data) {
+		n := len(data) - written
+		if n > maxTxBufSize {
+			n = maxTxBufSize
+		}
+		if err := s.enqueueTxChunk(ctx, data[written:written+n]); err != nil {
+			return written, err
+		}
+		written += n
+	}
+	return written, nil
+}
+
+// maxTxBufSize is the per-session transmit buffer backpressure limit.
+const maxTxBufSize = 2 * 1024 * 1024
+
+func (s *Session) enqueueTxChunk(ctx context.Context, data []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// Backpressure: block when txBuf exceeds 2MB
-	for (len(s.txBuf) > 2*1024*1024 || len(s.txBuf)+len(data) > 2*1024*1024) && !s.closed {
+	for (len(s.txBuf) > maxTxBufSize || len(s.txBuf)+len(data) > maxTxBufSize) && !s.closed {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -240,11 +275,14 @@ func (s *Session) ExtractTxBatch(isClient bool) (payload []byte, seq uint64, clo
 }
 
 func (s *Session) ProcessRx(env *Envelope) {
+	s.processMu.Lock()
+	defer s.processMu.Unlock()
+
 	s.mu.Lock()
 
 	if s.rxClosed {
 		s.mu.Unlock()
-		return // Ignore packets if the channel is already safely closed
+		return // RxChan is closed; nothing can be delivered.
 	}
 
 	// Collect payloads to send outside the lock to avoid deadlock
@@ -295,7 +333,8 @@ func (s *Session) ProcessRx(env *Envelope) {
 			s.mu.Unlock()
 			return
 		}
-		// Deep-copy payload — env.Payload slice is reused after ProcessRx returns.
+		// Deep-copy payload so the queued envelope does not alias the
+		// decoder's buffer.
 		payloadLen := len(env.Payload)
 		s.rxQueue[env.Seq] = Envelope{
 			SessionID:  env.SessionID,

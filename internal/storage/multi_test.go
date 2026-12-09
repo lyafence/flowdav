@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -221,7 +222,7 @@ func TestMultiBackend(t *testing.T) {
 	// Test Download: should try each backend until one succeeds.
 	// We'll set up mock1 to fail, mock2 to succeed, and mock3 to not be called.
 	mock1.DownloadFunc = func(_ context.Context, _ string) (io.ReadCloser, error) {
-		// Since we don't have a predefined ErrNotExist in storage, we'll use a generic error and check that it tries the next.
+		// mock1 fails; the wrapper must try the next backend.
 		return nil, errors.New("not found")
 	}
 	mock2.DownloadFunc = func(_ context.Context, _ string) (io.ReadCloser, error) {
@@ -513,6 +514,70 @@ func TestDownloadSkipsOpenBreaker(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, rc)
 	_ = rc.Close()
+}
+
+// TestDownloadMixedErrorsNotReportedAsMissing: an outage must not look like a
+// missing file, or callers skip the retry path.
+func TestDownloadMixedErrorsNotReportedAsMissing(t *testing.T) {
+	be0 := &mockBackend{DownloadFunc: func(_ context.Context, _ string) (io.ReadCloser, error) {
+		return nil, fmt.Errorf("download: %w", os.ErrNotExist)
+	}}
+	be1 := &mockBackend{DownloadFunc: func(_ context.Context, _ string) (io.ReadCloser, error) {
+		return nil, errors.New("dial tcp: connection refused")
+	}}
+	multi := NewMultiBackend([]Backend{be0, be1})
+
+	_, err := multi.Download(context.Background(), "f.bin")
+	require.Error(t, err)
+	assert.False(t, errors.Is(err, os.ErrNotExist), "a network failure must not look like a missing file")
+	assert.Contains(t, err.Error(), "connection refused")
+
+	// All backends reporting 404 is a genuine "not found".
+	be1.DownloadFunc = func(_ context.Context, _ string) (io.ReadCloser, error) {
+		return nil, fmt.Errorf("download: %w", os.ErrNotExist)
+	}
+	_, err = multi.Download(context.Background(), "f.bin")
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, os.ErrNotExist))
+}
+
+// TestDownloadAllBackendsSkippedIsUnavailable: every backend in cooldown means
+// "unavailable", not "file missing".
+func TestDownloadAllBackendsSkippedIsUnavailable(t *testing.T) {
+	multi := NewMultiBackend([]Backend{&mockBackend{}, &mockBackend{}})
+	multi.mu.Lock()
+	for i := range multi.health {
+		multi.health[i].rateLimitedUntil = time.Now().Add(time.Minute)
+	}
+	multi.mu.Unlock()
+
+	_, err := multi.Download(context.Background(), "f.bin")
+	require.ErrorIs(t, err, ErrBackendUnavailable)
+}
+
+func TestDownloadNoBackendsIsUnavailable(t *testing.T) {
+	multi := NewMultiBackend(nil)
+	_, err := multi.Download(context.Background(), "f.bin")
+	require.ErrorIs(t, err, ErrBackendUnavailable)
+}
+
+// TestDownloadSkippedBackendIsUnavailable: a 404 from the backends that were
+// asked must not become "file missing" while another backend is in cooldown.
+func TestDownloadSkippedBackendIsUnavailable(t *testing.T) {
+	be0 := &mockBackend{}
+	be1 := &mockBackend{}
+	multi := NewMultiBackend([]Backend{be0, be1})
+
+	multi.mu.Lock()
+	multi.health[0].rateLimitedUntil = time.Now().Add(time.Minute)
+	multi.mu.Unlock()
+
+	be1.DownloadFunc = func(_ context.Context, _ string) (io.ReadCloser, error) {
+		return nil, fmt.Errorf("download: %w", os.ErrNotExist)
+	}
+
+	_, err := multi.Download(context.Background(), "f.bin")
+	require.ErrorIs(t, err, ErrBackendUnavailable)
 }
 
 // TestStatsRedactsBackendURL verifies the unauthenticated /health endpoint

@@ -71,10 +71,11 @@ android {
     lint {
         warningsAsErrors = true
         abortOnError = true
-        // Version-availability checks duplicate Dependabot and fail CI the
-        // moment a newer Gradle/AGP is released; they are not code-quality
-        // issues (AGENTS.md: tool versions are Dependabot's concern).
+        // Version-availability checks duplicate Dependabot (android/ updates)
+        // and fail CI as soon as a release lands; they are not code-quality
+        // issues.
         disable += "AndroidGradlePluginVersion"
+        disable += "GradleDependency"
     }
 
     buildFeatures {
@@ -102,8 +103,8 @@ dependencies {
     implementation("androidx.core:core-ktx:1.19.1")
     implementation("com.google.android.material:material:1.14.0")
     implementation("androidx.activity:activity-ktx:1.13.0")
-    implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.11.0")
-    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.11.0")
+    implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.11.1")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.11.1")
     implementation("androidx.security:security-crypto:1.1.0")
     // Offline QR scanning without Play Services (privacy-first: no Google deps).
     // Latest release is 4.3.0 (Oct 2021) but the library is stable and

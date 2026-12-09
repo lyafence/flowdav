@@ -40,6 +40,7 @@ fuzz:
 	go test -fuzztime=30s -fuzz '^FuzzEnvelopeDecode$$' ./internal/transport/
 	go test -fuzztime=30s -fuzz '^FuzzDecodeEnvelopeWithCryptoNoCrypto$$' ./internal/transport/
 	go test -fuzztime=30s -fuzz '^FuzzDecodeEnvelopeWithCrypto$$' ./internal/transport/
+	go test -fuzztime=30s -fuzz '^FuzzDecodeEnvelopeWithCryptoAAD$$' ./internal/transport/
 
 # Static analysis
 lint:
@@ -47,7 +48,7 @@ lint:
 
 # Kotlin style gate (android_studio code style via .editorconfig).
 # Version is pinned here; CI calls this target so there is one source of truth.
-KTLINT_VERSION ?= 1.8.0
+KTLINT_VERSION ?= 2.0.0
 KTLINT_BIN ?= $(HOME)/.cache/flowdav/ktlint-$(KTLINT_VERSION)
 
 lint-kotlin:

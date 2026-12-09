@@ -11,7 +11,7 @@
 | `make bench` | Run benchmarks: `go test -bench=. -benchmem -timeout 180s ./internal/transport/` |
 | `make test-e2e` | E2E tests (requires podman; runs `scripts/test_e2e.sh`) |
 | `make test-e2e-encrypted` | E2E + encrypted configs |
-| `make fuzz` | Run fuzz tests (30s each: envelope + encrypted decoder) |
+| `make fuzz` | Run fuzz tests (30s each: 5 envelope/decoder targets) |
 | `make vulncheck` | Run govulncheck vulnerability scan |
 | `make encrypt FILE=config.json` | Encrypt config (also: `FLOWDAV_PASSWORD=secret make encrypt`) |
 | `make tidy` | `go mod tidy -e` (CI checks `git diff go.mod go.sum`) |
@@ -50,7 +50,9 @@ SOCKS5 ←→ client ←→ WebDAV ←→ server ←→ destination
 
 - Server has **zero listening ports** for data — all data via WebDAV storage (optional health endpoint on loopback only).
 - WebDAV is passive dumb storage; client encrypts/muxes, server decrypts/demuxes.
-- AES-256-GCM + HMAC-SHA256 on all data.
+- AES-256-GCM + HMAC-SHA256 on all data. Crypto frames are bound to the storage filename via AAD (protocol v2) — a frame is only valid in the file it was written to.
+- Envelope v2 carries a sender timestamp; session creation rejects envelopes outside the ±5 min clock-skew window (timestamp `0` is accepted for tests), and tombstones live 10 min. There is no persistent replay cache: the residual replay window after a process restart is the skew window. Clocks must agree within that window.
+- Tail padding is an authenticated frame (compress flag `0x02`), never raw trailing bytes; the decoder treats it as a clean end of stream.
 - Random filenames `{dir_byte}{16_hex}` — no metadata leaks. Mapped to `{subdir}/{uppercase_hex}` on storage (direction byte → subdirectory: `r`→`invoices`, `s`→`receipts`).
 - WebDAV listings accept only payload names (`16` hex chars) and skip directories. Do not widen this to arbitrary files: `processDownload` deletes files it consumes, so a shared WebDAV directory can lose unrelated data.
 - Backend operations must honor `ctx`: `Upload`/`Delete` use `http.NewRequestWithContext`; `Login`/`ListQuery` use the cancellable wrapper. Do not reintroduce `_ = ctx` or unbounded shutdown.
@@ -67,7 +69,7 @@ SOCKS5 ←→ client ←→ WebDAV ←→ server ←→ destination
 
 The pre-commit hook (`.githooks/pre-commit`) checks:
 - `gofmt` on `cmd/ internal/`
-- `goimports` with `-local github.com/lyafence/flowdav`
+- `goimports` with `-local github.com/lyafence/flowdav` (optional; skipped if not installed)
 - `go vet ./...`
 - Bans `math/rand`, `os/exec` in production code (`cmd/`, `internal/`, excludes `_test.go`)
 - Bans `database/sql` in production code (same scope)
@@ -88,7 +90,7 @@ Install with `make hooks`.
 
 - Flags: `-c config.json` (client), `-s config.json` (server), `-e config.json` (encrypt), `-g config.json` (generate), `-p master_password`, `-l loglevel`, `--version`, `--qr` (QR of encrypted config with `-e`), `--remove-source` (delete plaintext after `-e`)
 - Fields: `enc_key` / `hmac_key` (32-byte base64), `max_message_size` (default 16MB), `max_sessions` (server, default 0 = unlimited), `idle_timeout_ms` (default 10000), `webdav.backends` (array), `health_port` (e.g. `"127.0.0.1:9191"`), `log_level` (`debug`, `info`, `warn`, `error`)
-- `padding_size` (bucket size for tail padding; 0 = off), `hold_ms` (max server-side random delay before flush; 0 = off) — optional settings
+- `padding_size` (bucket size for tail padding; 0 = off, minimum 64 when enabled), `hold_ms` (max server-side random delay before flush; 0 = off) — optional settings
 - `socks5_user` / `socks5_pass` must be set together; a partial pair is rejected by `ValidateAppConfig` (it would silently select NoAuth)
 - Health: `GET /health` on `health_port` → JSON stats (active sessions, retry counters, tx queue depth, per-backend circuit breaker state)
 
@@ -102,7 +104,7 @@ Install with `make hooks`.
 
 ## Coding Conventions
 
-- Go 1.27.3, stdlib preferred.
+- Go 1.27.5, stdlib preferred.
 - Tests: `testing` package, table-driven, `-race` enabled.
 - Benchmarks: `bench_test.go` in `internal/transport`. Run with `make bench`.
 - Imports: stdlib → third-party → internal, blank-line separated.

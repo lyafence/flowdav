@@ -236,6 +236,70 @@ func TestValidateAppConfigRejectsPartialSOCKS5Creds(t *testing.T) {
 	}
 }
 
+// TestValidateAppConfigNumericLimits covers the range checks added for values
+// that would otherwise overflow time.Duration or be silently ignored.
+func TestValidateAppConfigNumericLimits(t *testing.T) {
+	encKey := make([]byte, 32)
+	hmacKey := make([]byte, 32)
+	for i := range hmacKey {
+		hmacKey[i] = 1
+	}
+	base := func() *AppConfig {
+		return &AppConfig{
+			WebDAV:  &WebDAVConfig{URL: "https://webdav.example.com", Login: "user", Token: "tok"},
+			EncKey:  base64Encode(encKey),
+			HMacKey: base64Encode(hmacKey),
+		}
+	}
+	tests := []struct {
+		name    string
+		mutate  func(*AppConfig)
+		wantErr bool
+	}{
+		{"valid", func(*AppConfig) {}, false},
+		{"padding below minimum", func(c *AppConfig) { c.PaddingSize = 63 }, true},
+		{"padding ok", func(c *AppConfig) { c.PaddingSize = 4096 }, false},
+		{"negative padding", func(c *AppConfig) { c.PaddingSize = -1 }, true},
+		{"negative connections", func(c *AppConfig) { c.MaxConnections = -1 }, true},
+		{"negative sessions", func(c *AppConfig) { c.MaxSessions = -1 }, true},
+		{"negative max message", func(c *AppConfig) { c.MaxMessageSize = -1 }, true},
+		{"negative flush", func(c *AppConfig) { c.FlushRateMs = -1 }, true},
+		{"negative hold", func(c *AppConfig) { c.HoldMs = -1 }, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := base()
+			tt.mutate(cfg)
+			if err := ValidateAppConfig(cfg); (err != nil) != tt.wantErr {
+				t.Errorf("ValidateAppConfig error = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+
+	// Duration overflow is only expressible when int is 64-bit.
+	huge := int64(1<<63-1)/1_000_000 + 1
+	if huge <= int64(^uint(0)>>1) {
+		cfg := base()
+		cfg.MaxPollMs = int(huge)
+		if err := ValidateAppConfig(cfg); err == nil {
+			t.Error("expected overflow-sized max_poll_ms to be rejected")
+		}
+	}
+
+	// A backends array plus top-level connection fields is ambiguous.
+	cfg := base()
+	cfg.WebDAV = &WebDAVConfig{
+		Login: "global",
+		Backends: []WebDAVConfig{
+			{URL: "https://a.example.com"},
+			{URL: "https://b.example.com"},
+		},
+	}
+	if err := ValidateAppConfig(cfg); err == nil {
+		t.Error("expected webdav.backends + top-level login to be rejected")
+	}
+}
+
 func TestParseAppConfigRejectsUnknownField(t *testing.T) {
 	encKey := base64.StdEncoding.EncodeToString(make([]byte, 32))
 	hmacRaw := make([]byte, 32)

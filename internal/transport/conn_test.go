@@ -2,6 +2,7 @@ package transport
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"sync"
@@ -22,6 +23,47 @@ func TestVirtualConnWriteClosed(t *testing.T) {
 	}
 	if n != 0 {
 		t.Fatalf("expected n=0 on closed write, got %d", n)
+	}
+}
+
+// TestVirtualConnWriteDeadlineDuringBackpressure verifies a write deadline
+// interrupts a write blocked on the tx buffer limit, not just one that is
+// already expired on entry.
+func TestVirtualConnWriteDeadlineDuringBackpressure(t *testing.T) {
+	s := NewSession("sess-write-deadline")
+	s.mu.Lock()
+	s.txBuf = make([]byte, maxTxBufSize)
+	s.mu.Unlock()
+
+	v := NewVirtualConnWithOnClose(context.Background(), s, nil, nil)
+	defer v.Close()
+	if err := v.SetWriteDeadline(time.Now().Add(50 * time.Millisecond)); err != nil {
+		t.Fatalf("SetWriteDeadline: %v", err)
+	}
+
+	n, err := v.Write([]byte("payload"))
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("expected os.ErrDeadlineExceeded, got %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("expected n=0 (nothing fit), got %d", n)
+	}
+}
+
+// TestEnqueueTxNReportsPartialWrite verifies the byte count on a failed
+// backpressure wait, so forwarding callers do not resend queued bytes.
+func TestEnqueueTxNReportsPartialWrite(t *testing.T) {
+	s := NewSession("sess-partial")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	data := make([]byte, 2*maxTxBufSize)
+	n, err := s.EnqueueTxN(ctx, data)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if n != maxTxBufSize {
+		t.Fatalf("queued %d bytes, want %d (the chunk that fit)", n, maxTxBufSize)
 	}
 }
 

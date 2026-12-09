@@ -109,6 +109,7 @@
     <string name="import_confirm_title">Import config?</string>
     <string name="import_confirm_body">From %1$s.\n\n%2$s\n\nOnly import configs you trust — flowdav traffic goes through this WebDAV server.</string>
     <string name="import_confirm_host">WebDAV: %1$s</string>
+    <string name="import_confirm_host_path">WebDAV: %1$s (base path: %2$s)</string>
     <string name="import_confirm_encrypted">Encrypted config — the server can\'t be verified until you enter the master password.</string>
     <string name="import_confirm_unverified">The config could not be verified — only import it if you trust the source.</string>
     <string name="import_source_link">a link</string>

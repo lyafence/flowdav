@@ -1,13 +1,19 @@
 package flowdavmobile
 
 import (
+	"bytes"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/lyafence/flowdav/internal/config"
 )
 
 func TestDecodeKey(t *testing.T) {
@@ -104,6 +110,7 @@ func TestErrorCodesStable(t *testing.T) {
 		"invalid_config",
 		"invalid_key",
 		"already_running",
+		"stopped",
 		"storage_init",
 		"listen_failed",
 		"runtime",
@@ -115,6 +122,7 @@ func TestErrorCodesStable(t *testing.T) {
 		string(ErrInvalidConfig),
 		string(ErrInvalidKey),
 		string(ErrAlreadyRunning),
+		string(ErrStopped),
 		string(ErrStorageInit),
 		string(ErrListenFailed),
 		string(ErrRuntime),
@@ -194,6 +202,118 @@ func TestSetSocks5AuthRejectsPartialPair(t *testing.T) {
 	mu.Unlock()
 	require.Equal(t, "user", u)
 	require.Equal(t, "pass", p)
+}
+
+// TestStartStopStateMachine covers the start-in-progress flags: the bridge
+// releases its lock during the WebDAV login, so a Stop (or the UI poll loop)
+// can arrive while `starting` is true and must not race the startup.
+func TestStartStopStateMachine(t *testing.T) {
+	reset := func() {
+		mu.Lock()
+		starting, stopRequested = false, false
+		eng, cancel = nil, nil
+		mu.Unlock()
+	}
+	reset()
+	t.Cleanup(reset)
+
+	// A second start while one is in progress is refused, and observers can
+	// tell "starting" from "stopped" (the watchdog relies on it).
+	mu.Lock()
+	starting = true
+	mu.Unlock()
+	st := GetStatus()
+	require.True(t, st.Starting, "GetStatus must report a start in progress")
+	require.False(t, st.Running)
+	err := startProxy(&config.AppConfig{}, "127.0.0.1:0")
+	require.Equal(t, ErrAlreadyRunning, codeOf(err))
+
+	// Stop during the start is deferred, not applied to a half-built engine.
+	StopProxy()
+	mu.Lock()
+	deferred := stopRequested
+	mu.Unlock()
+	require.True(t, deferred, "Stop during start must be deferred")
+
+	// The deferred error path returns immediately instead of blocking.
+	mu.Lock()
+	stopRequested = false
+	mu.Unlock()
+	require.Empty(t, StopAndError())
+	mu.Lock()
+	deferred = stopRequested
+	mu.Unlock()
+	require.True(t, deferred, "StopAndError during start must also defer")
+}
+
+// TestStartFailureExposesErrorCode: a failed start must leave its code in
+// GetStatus so a second caller (or the status poll) sees the real reason.
+func TestStartFailureExposesErrorCode(t *testing.T) {
+	reset := func() {
+		mu.Lock()
+		starting, stopRequested = false, false
+		startCancel = nil
+		eng, cancel = nil, nil
+		lastErrCode = ""
+		mu.Unlock()
+	}
+	reset()
+	t.Cleanup(reset)
+
+	err := startProxy(&config.AppConfig{WebDAV: &config.WebDAVConfig{}}, "127.0.0.1:0")
+	require.Equal(t, ErrInvalidConfig, codeOf(err))
+	require.Equal(t, string(ErrInvalidConfig), GetStatus().ErrorCode)
+}
+
+// TestStopProxyCancelsStartupLogin: a stop while the WebDAV login is in flight
+// must abort the login instead of leaving the bridge "starting" until the HTTP
+// client times out.
+func TestStopProxyCancelsStartupLogin(t *testing.T) {
+	reset := func() {
+		mu.Lock()
+		starting, stopRequested = false, false
+		startCancel = nil
+		eng, cancel = nil, nil
+		mu.Unlock()
+	}
+	reset()
+	t.Cleanup(reset)
+
+	blocked := make(chan struct{}, 1)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
+		select {
+		case blocked <- struct{}{}:
+		default:
+		}
+		<-release
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	cfg := &config.AppConfig{
+		WebDAV:  &config.WebDAVConfig{URL: srv.URL, Login: "user", Token: "token"},
+		EncKey:  base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 32)),
+		HMacKey: base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{2}, 32)),
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- startProxy(cfg, "127.0.0.1:0") }()
+
+	select {
+	case <-blocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("startup never reached the WebDAV server")
+	}
+
+	StopProxy()
+
+	select {
+	case err := <-done:
+		require.Equal(t, ErrStopped, codeOf(err))
+	case <-time.After(3 * time.Second):
+		t.Fatal("startProxy blocked after StopProxy")
+	}
 }
 
 func TestCodeOfClassifies(t *testing.T) {

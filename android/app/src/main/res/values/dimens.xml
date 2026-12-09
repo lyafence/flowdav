@@ -4,6 +4,8 @@
     <dimen name="screen_padding">16dp</dimen>
     <dimen name="card_padding">16dp</dimen>
     <dimen name="icon_button_size">48dp</dimen>
+    <!-- Minimum tappable height (Material touch target). -->
+    <dimen name="touch_target_min">48dp</dimen>
     <dimen name="icon_button_padding">12dp</dimen>
     <dimen name="section_gap">16dp</dimen>
     <dimen name="item_gap">8dp</dimen>

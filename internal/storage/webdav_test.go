@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -93,6 +94,22 @@ func TestDownloadAuthHTTPErrorClassified(t *testing.T) {
 	}
 	if he.Code != http.StatusUnauthorized {
 		t.Fatalf("classified wrong code: got %d, want 401", he.Code)
+	}
+}
+
+// TestDownloadNotFoundIsErrNotExist pins the 404 mapping: retryStorage and
+// MultiBackend treat os.ErrNotExist as final, so a missing file must not look
+// like a backend outage.
+func TestDownloadNotFoundIsErrNotExist(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	backend := &WebDAVBackend{httpClient: srv.Client(), rootURL: srv.URL}
+	_, err := backend.Download(context.Background(), "r"+strings.Repeat("a", 16))
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("got %v, want os.ErrNotExist", err)
 	}
 }
 
@@ -257,7 +274,7 @@ func TestIsCGNAT(t *testing.T) {
 }
 
 func TestNewWebDAVBackendEmptyURL(t *testing.T) {
-	_, err := NewWebDAVBackend("", "", "", "", "")
+	_, err := NewWebDAVBackend(context.Background(), "", "", "", "", "")
 	if err == nil {
 		t.Fatal("expected error for empty URL")
 	}

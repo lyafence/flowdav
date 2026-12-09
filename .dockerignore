@@ -8,6 +8,12 @@ release/
 *.tmp
 *.zip
 *.log
+*.apk
+*.jks
+*.keystore
+# Android sources and build output are not part of the server/client image.
+android/
+.zed/
 .DS_Store
 .git/
 .github/

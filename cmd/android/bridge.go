@@ -33,6 +33,13 @@ var (
 	lastErrCode       ErrorCode
 	pendingSocks5User string
 	pendingSocks5Pass string
+	// starting is true while a proxy start is in progress outside the lock;
+	// stopRequested records a Stop that arrived meanwhile, and startCancel
+	// aborts the in-flight WebDAV login.
+	starting        bool
+	stopRequested   bool
+	startCancel     context.CancelFunc
+	startGeneration uint64
 
 	logMu    sync.Mutex
 	logBuf   [50]string
@@ -133,7 +140,10 @@ func getLogs() string {
 }
 
 type Status struct {
-	Running        bool
+	Running bool
+	// Starting is true while a start is in progress: observers must treat it
+	// as alive, not stopped.
+	Starting       bool
 	ActiveSessions int
 	ListenAddr     string
 	ErrorCode      string
@@ -152,6 +162,7 @@ const (
 	ErrInvalidConfig  ErrorCode = "invalid_config"
 	ErrInvalidKey     ErrorCode = "invalid_key"
 	ErrAlreadyRunning ErrorCode = "already_running"
+	ErrStopped        ErrorCode = "stopped"
 	ErrStorageInit    ErrorCode = "storage_init"
 	ErrListenFailed   ErrorCode = "listen_failed"
 	ErrRuntime        ErrorCode = "runtime"
@@ -174,7 +185,7 @@ func errResult(code ErrorCode, err error) *StartResult {
 	if err != nil {
 		msg = err.Error()
 	}
-	if msg != "" {
+	if msg != "" && code != ErrStopped {
 		logger.Error("StartProxy failed [%s]: %s", code, msg)
 	}
 	return &StartResult{Success: false, Code: string(code), Message: msg}
@@ -373,34 +384,77 @@ func ProbeTimeoutMs() int32 {
 }
 
 func startProxy(appCfg *config.AppConfig, listenAddr string) error {
+	initCtx, initCancel := context.WithCancel(context.Background())
+
 	mu.Lock()
-	defer mu.Unlock()
-
 	lastErrCode = ""
-
-	if eng != nil {
+	if eng != nil || starting {
+		mu.Unlock()
+		initCancel()
 		return coded(ErrAlreadyRunning, errors.New("proxy already running"))
 	}
-
-	logger.SetLevel("info")
-	logger.SetLevel(appCfg.LogLevel)
-	logEvent("Starting proxy on %s (WebDAV: %s)", listenAddr, redactURL(appCfg.WebDAV.URL))
+	startGeneration++
+	generation := startGeneration
+	starting = true
+	stopRequested = false
+	startCancel = initCancel
 	if pendingSocks5User != "" {
 		appCfg.SOCKS5User = pendingSocks5User
 		appCfg.SOCKS5Pass = pendingSocks5Pass
 		pendingSocks5User = ""
 		pendingSocks5Pass = ""
 	}
+	mu.Unlock()
+	defer func() {
+		mu.Lock()
+		if startGeneration == generation {
+			startCancel = nil
+		}
+		mu.Unlock()
+		initCancel()
+	}()
+
+	logger.SetLevel("info")
+	logger.SetLevel(appCfg.LogLevel)
+	logEvent("Starting proxy on %s (WebDAV: %s)", listenAddr, redactURL(appCfg.WebDAV.URL))
+
+	fail := func(err error) error {
+		code := codeOf(err)
+		mu.Lock()
+		starting = false
+		stopped := stopRequested
+		stopRequested = false
+		if !stopped {
+			lastErrCode = code
+		}
+		mu.Unlock()
+		if stopped {
+			return coded(ErrStopped, errors.New("stopped during startup"))
+		}
+		return err
+	}
+
 	// Re-validate the effective config: pending credentials are overlaid
 	// after the callers' validation, so any bad overlay must be caught here
 	// before the proxy starts.
 	if err := config.ValidateAppConfig(appCfg); err != nil {
-		return coded(ErrInvalidConfig, err)
+		return fail(coded(ErrInvalidConfig, err))
 	}
 
-	backend, multiBackend, err := storage.NewBackendFromConfig(appCfg.WebDAV, appCfg.TLSFingerprint)
+	// The WebDAV login can block for the whole HTTP timeout: run it without
+	// the bridge lock so GetStatus/StopProxy stay responsive.
+	backend, multiBackend, err := storage.NewBackendFromConfig(initCtx, appCfg.WebDAV, appCfg.TLSFingerprint)
 	if err != nil {
-		return coded(ErrStorageInit, err)
+		return fail(coded(ErrStorageInit, err))
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	starting = false
+	if stopRequested {
+		// Stop arrived during login; do not publish the started proxy.
+		stopRequested = false
+		return coded(ErrStopped, errors.New("stopped during startup"))
 	}
 
 	cryptoCfg := &transport.CryptoConfig{
@@ -410,12 +464,12 @@ func startProxy(appCfg *config.AppConfig, listenAddr string) error {
 	ctx, ctxCancel := context.WithCancel(context.Background())
 	engine := transport.NewEngine(backend, true, cryptoCfg)
 	transport.ApplyConfigToEngine(appCfg, engine)
-	engine.Start(ctx)
 	engine.OnSessionEnd = func(sessionID string) {
 		logEvent("Session %s ended", sessionID)
 	}
+	engine.Start(ctx)
 
-	serverOpts, err := transport.NewSocks5Options(transport.Socks5Config{
+	serverOpts := transport.NewSocks5Options(transport.Socks5Config{
 		ListenAddr:   listenAddr,
 		User:         appCfg.SOCKS5User,
 		Pass:         appCfg.SOCKS5Pass,
@@ -424,18 +478,13 @@ func startProxy(appCfg *config.AppConfig, listenAddr string) error {
 		MultiBackend: multiBackend,
 		LogFn:        logEvent,
 	})
-	if err != nil {
-		engine.Stop()
-		ctxCancel()
-		logger.Error("SOCKS5 options: %v", err)
-		return coded(ErrUnknown, err)
-	}
 
 	server := socks5.NewServer(serverOpts...)
 	listener, err := net.Listen("tcp", listenAddr)
 	if err != nil {
 		engine.Stop()
 		ctxCancel()
+		lastErrCode = ErrListenFailed
 		logger.Error("listen %s failed: %v", listenAddr, err)
 		return coded(ErrListenFailed, err)
 	}
@@ -481,6 +530,15 @@ func startProxy(appCfg *config.AppConfig, listenAddr string) error {
 func StopProxy() {
 	mu.Lock()
 	defer mu.Unlock()
+	if starting {
+		// Abort the in-flight WebDAV login instead of leaving the bridge busy
+		// until the HTTP client times out.
+		stopRequested = true
+		if startCancel != nil {
+			startCancel()
+		}
+		return
+	}
 	logEvent("Proxy stopped")
 	stopLocked()
 }
@@ -528,9 +586,10 @@ func GetStatus() *Status {
 	e := eng
 	addr := currentAddr
 	errCode := lastErrCode
+	isStarting := starting
 	mu.Unlock()
 
-	s := &Status{Running: e != nil, ListenAddr: addr, ErrorCode: string(errCode)}
+	s := &Status{Running: e != nil, Starting: isStarting, ListenAddr: addr, ErrorCode: string(errCode)}
 	if e != nil {
 		stats := e.Stats()
 		s.ActiveSessions = stats.ActiveSessions
@@ -540,13 +599,21 @@ func GetStatus() *Status {
 	return s
 }
 
-// StopAndError returns a deferred error code from after a successful start:
-// phase 1 reports start failures via *StartResult, phase 2 (SOCKS5 goroutine
-// died shortly after a successful start) surfaces ErrRuntime here. Empty means
-// no deferred error.
+// StopAndError returns a deferred error code and stops the proxy: phase 1
+// reports start failures via *StartResult, phase 2 (SOCKS5 goroutine died
+// after a successful start) surfaces ErrRuntime here. Empty means no error.
+// While a start is in progress it only records the stop request and returns "".
 func StopAndError() string {
 	mu.Lock()
 	defer mu.Unlock()
+
+	if starting {
+		stopRequested = true
+		if startCancel != nil {
+			startCancel()
+		}
+		return ""
+	}
 
 	code := ErrorCode("")
 	if socksErrCh != nil {

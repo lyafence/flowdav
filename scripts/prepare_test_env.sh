@@ -76,6 +76,7 @@ gen_config "flowdav_test.json" '{
   "log_level": "debug",
   "socks5_user": "",
   "socks5_pass": "",
+  "padding_size": 4096,
   "health_port": "127.0.0.1:9190"
 }'
 
@@ -110,6 +111,7 @@ gen_config "flowdav_test_multi.json" '{
   "log_level": "debug",
   "socks5_user": "",
   "socks5_pass": "",
+  "padding_size": 4096,
   "health_port": "127.0.0.1:9190"
 }'
 

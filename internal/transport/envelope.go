@@ -15,6 +15,11 @@ type Envelope struct {
 	// Seq is the sequence number for ordering packets.
 	Seq uint64
 
+	// Timestamp is the sender's wall clock in Unix milliseconds. Receivers
+	// reject envelopes outside a clock-skew window when creating a session,
+	// so a captured file cannot be replayed later. 0 means unset (tests).
+	Timestamp uint64
+
 	// TargetAddr is used by the client on the first sequence to tell the server where to connect.
 	TargetAddr string
 
@@ -31,8 +36,10 @@ type Envelope struct {
 }
 
 const (
-	MagicByte   = 0x1F
-	VersionByte = 0x01
+	MagicByte = 0x1F
+	// VersionByte 2 adds the Timestamp field (replay protection). Peers from
+	// version 1 are rejected explicitly.
+	VersionByte = 0x02
 )
 
 // MaxStringLen is the maximum allowed length for SessionID and TargetAddr
@@ -51,10 +58,8 @@ func (e *Envelope) MarshalBinary() ([]byte, error) {
 		return nil, fmt.Errorf("payload too large: %d bytes (max %d)", len(e.Payload), MaxMessageSize)
 	}
 
-	totalSize := 1 + 1 + 2 + len(e.SessionID) + 8 + 2 + len(e.TargetAddr) + 1 + 4 + len(e.Payload) + 1
-	if totalSize < 0 {
-		return nil, fmt.Errorf("envelope too large: %d bytes (overflow)", totalSize)
-	}
+	// Payload is capped at MaxMessageSize (≤1GB), so this cannot overflow int.
+	totalSize := 1 + 1 + 2 + len(e.SessionID) + 8 + 8 + 2 + len(e.TargetAddr) + 1 + 4 + len(e.Payload) + 1
 	buf := make([]byte, totalSize)
 
 	buf[0] = MagicByte
@@ -65,6 +70,9 @@ func (e *Envelope) MarshalBinary() ([]byte, error) {
 	offset += len(e.SessionID)
 
 	binary.BigEndian.PutUint64(buf[offset:], e.Seq)
+	offset += 8
+
+	binary.BigEndian.PutUint64(buf[offset:], e.Timestamp)
 	offset += 8
 
 	binary.BigEndian.PutUint16(buf[offset:], uint16(len(e.TargetAddr)))
@@ -109,9 +117,6 @@ func (e *Envelope) UnmarshalBinary(data []byte) (int, error) {
 	sidLen := int(binary.BigEndian.Uint16(data[offset:]))
 	offset += 2
 
-	if sidLen > MaxStringLen {
-		return 0, fmt.Errorf("session ID too long: %d bytes (max %d)", sidLen, MaxStringLen)
-	}
 	if len(data) < offset+sidLen {
 		return 0, io.ErrUnexpectedEOF
 	}
@@ -124,15 +129,18 @@ func (e *Envelope) UnmarshalBinary(data []byte) (int, error) {
 	e.Seq = binary.BigEndian.Uint64(data[offset:])
 	offset += 8
 
+	if len(data) < offset+8 {
+		return 0, io.ErrUnexpectedEOF
+	}
+	e.Timestamp = binary.BigEndian.Uint64(data[offset:])
+	offset += 8
+
 	if len(data) < offset+2 {
 		return 0, io.ErrUnexpectedEOF
 	}
 	addrLen := int(binary.BigEndian.Uint16(data[offset:]))
 	offset += 2
 
-	if addrLen > MaxStringLen {
-		return 0, fmt.Errorf("target address too long: %d bytes (max %d)", addrLen, MaxStringLen)
-	}
 	if len(data) < offset+addrLen {
 		return 0, io.ErrUnexpectedEOF
 	}
@@ -165,10 +173,9 @@ func (e *Envelope) UnmarshalBinary(data []byte) (int, error) {
 	offset += payloadLen
 
 	if offset+1 > len(data) {
-		e.BackendIdx = 0
-	} else {
-		e.BackendIdx = data[offset]
+		return 0, io.ErrUnexpectedEOF
 	}
+	e.BackendIdx = data[offset]
 	offset++
 
 	return offset, nil
@@ -197,9 +204,6 @@ func (e *Envelope) Decode(r io.Reader) error {
 		return err
 	}
 	sidLen := int(binary.BigEndian.Uint16(sidLenBuf[:]))
-	if sidLen > MaxStringLen {
-		return fmt.Errorf("session ID too long: %d bytes (max %d)", sidLen, MaxStringLen)
-	}
 	sidBuf := make([]byte, sidLen)
 	if _, err := io.ReadFull(r, sidBuf); err != nil {
 		return err
@@ -212,14 +216,17 @@ func (e *Envelope) Decode(r io.Reader) error {
 	}
 	e.Seq = binary.BigEndian.Uint64(seqBuf[:])
 
+	var tsBuf [8]byte
+	if _, err := io.ReadFull(r, tsBuf[:]); err != nil {
+		return err
+	}
+	e.Timestamp = binary.BigEndian.Uint64(tsBuf[:])
+
 	var addrLenBuf [2]byte
 	if _, err := io.ReadFull(r, addrLenBuf[:]); err != nil {
 		return err
 	}
 	addrLen := int(binary.BigEndian.Uint16(addrLenBuf[:]))
-	if addrLen > MaxStringLen {
-		return fmt.Errorf("target address too long: %d bytes (max %d)", addrLen, MaxStringLen)
-	}
 	addrBuf := make([]byte, addrLen)
 	if _, err := io.ReadFull(r, addrBuf); err != nil {
 		return err
@@ -251,10 +258,6 @@ func (e *Envelope) Decode(r io.Reader) error {
 
 	var backendIdxBuf [1]byte
 	if _, err := io.ReadFull(r, backendIdxBuf[:]); err != nil {
-		if err == io.ErrUnexpectedEOF {
-			e.BackendIdx = 0
-			return nil
-		}
 		return err
 	}
 	e.BackendIdx = backendIdxBuf[0]

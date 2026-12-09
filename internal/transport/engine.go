@@ -21,10 +21,9 @@ import (
 // Engine manages the local sessions, periodically flushes Tx buffers to files,
 // and polls for new Rx files.
 //
-// Lock ordering: all mutexes are acquired sequentially with one exception —
-// sessionMu.RLock may be held while locking Session.mu (in txQueueStats).
-// No code path ever reverses this order (Session.mu → sessionMu), so
-// deadlock is impossible. All other mutexes are never held concurrently.
+// Lock ordering: flushMu → sessionMu → Session.mu, and sessionMu →
+// closedSessionsMu. No path reverses either. Session.processMu → mu → rxSendMu
+// stays inside a session and is never taken under Engine locks.
 type Engine struct {
 	backend storage.Backend
 	myDir   Direction // DirReq for client, DirRes for server
@@ -92,6 +91,18 @@ type Engine struct {
 	// uploadJobs feeds a fixed pool of upload workers
 	uploadJobs chan uploadJob
 
+	// uploadPending covers queued and in-flight jobs; Drain waits for zero.
+	uploadPending atomic.Int64
+
+	// uploadDropped counts batches lost during shutdown so Drain can report them.
+	uploadDropped atomic.Int64
+	// uploadFailed counts batches whose primary and fallback uploads failed.
+	uploadFailed atomic.Int64
+
+	// flushMu serializes flushAll (flushLoop vs Drain): gzip.Writer is not
+	// safe for concurrent use.
+	flushMu sync.Mutex
+
 	uploadRetries   atomic.Int64
 	downloadRetries atomic.Int64
 }
@@ -106,7 +117,31 @@ type uploadJob struct {
 const (
 	defaultPollInterval    = 500 * time.Millisecond
 	defaultMaxPollInterval = 60 * time.Second
+
+	// staleFileTTL: drop files left by a dead peer. Session creation is
+	// already rejected after maxClockSkew.
+	staleFileTTL = 15 * time.Minute
+
+	// tombstoneTTL: ignores replayed files for a closed session.
+	tombstoneTTL = 10 * time.Minute
+
+	// shutdownEnqueueGrace lets an extracted batch reach workers after cancel.
+	shutdownEnqueueGrace = 5 * time.Second
 )
+
+// maxClockSkew bounds the difference between a peer's clock and ours before
+// an envelope is treated as stale (replayed).
+const maxClockSkew = 5 * time.Minute
+
+// acceptsTimestamp reports whether ts (Unix ms) is fresh enough to create a
+// session from. 0 means unset (tests): a forged frame cannot pass GCM anyway.
+func acceptsTimestamp(ts uint64) bool {
+	if ts == 0 {
+		return true
+	}
+	d := time.Since(time.UnixMilli(int64(ts)))
+	return d <= maxClockSkew && d >= -maxClockSkew
+}
 
 func NewEngine(backend storage.Backend, isClient bool, cryptoCfg *CryptoConfig) *Engine {
 	e := &Engine{
@@ -187,9 +222,22 @@ func (e *Engine) SetHoldMax(ms int) {
 	}
 }
 
+// Start launches the engine goroutines. Stop must be called even when ctx is
+// canceled: upload workers are bound to stopCh so shutdown can drain them.
 func (e *Engine) Start(ctx context.Context) {
 	numWorkers := cap(e.sem)
-	e.wg.Add(3 + numWorkers)
+	// Uploads outlive a plain ctx cancel: shutdown is cancel → Drain → Stop,
+	// and Drain still has to push the tail. Only Stop cancels them.
+	uploadCtx, uploadCancel := context.WithCancel(context.WithoutCancel(ctx))
+	e.wg.Add(4 + numWorkers)
+	go func() {
+		defer e.wg.Done()
+		select {
+		case <-e.stopCh:
+			uploadCancel()
+		case <-uploadCtx.Done():
+		}
+	}()
 	go func() {
 		defer e.wg.Done()
 		e.flushLoop(ctx)
@@ -205,13 +253,14 @@ func (e *Engine) Start(ctx context.Context) {
 	for i := 0; i < numWorkers; i++ {
 		go func() {
 			defer e.wg.Done()
-			e.uploadWorker(ctx)
+			e.uploadWorker(uploadCtx)
 		}()
 	}
 	e.downloadPool.Start(ctx, e.stopCh)
 }
 
-// Stop gracefully shuts down all engine goroutines
+// Stop gracefully shuts down all engine goroutines. Call Drain first to flush
+// session buffers; Stop itself does not upload them.
 func (e *Engine) Stop() {
 	e.wgMu.Lock()
 	if e.stopped {
@@ -221,6 +270,17 @@ func (e *Engine) Stop() {
 	e.stopped = true
 	close(e.stopCh)
 	e.wgMu.Unlock()
+
+	// Unblock readers/writers before waiting for workers.
+	e.sessionMu.Lock()
+	sessions := make([]*Session, 0, len(e.sessions))
+	for _, s := range e.sessions {
+		sessions = append(sessions, s)
+	}
+	e.sessionMu.Unlock()
+	for _, s := range sessions {
+		s.Close()
+	}
 
 	e.wg.Wait()
 	e.downloadPool.Stop()
@@ -233,6 +293,9 @@ func (e *Engine) Drain(ctx context.Context) error {
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
 
+	e.uploadDropped.Store(0)
+	e.uploadFailed.Store(0)
+
 	var gw *gzip.Writer
 	if e.cryptoCfg != nil {
 		gw, _ = gzip.NewWriterLevel(io.Discard, gzip.DefaultCompression)
@@ -244,6 +307,12 @@ func (e *Engine) Drain(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
+			// Keep the check and the flush under one lock: otherwise a
+			// concurrent flushAll can extract bytes after the check and leave
+			// them without an upload worker once Stop closes stopCh.
+			e.flushMu.Lock()
+			e.flushAllLocked(ctx, gw)
+
 			e.sessionMu.RLock()
 			pendingBuf := false
 			for _, s := range e.sessions {
@@ -253,12 +322,19 @@ func (e *Engine) Drain(ctx context.Context) error {
 				}
 			}
 			e.sessionMu.RUnlock()
+			pending := pendingBuf || e.uploadPending.Load() != 0
+			dropped := e.uploadDropped.Load()
+			e.flushMu.Unlock()
 
-			if !pendingBuf && len(e.uploadJobs) == 0 {
+			if !pending {
+				if dropped > 0 {
+					return fmt.Errorf("drain dropped %d upload batch(es) during shutdown", dropped)
+				}
+				if failed := e.uploadFailed.Load(); failed > 0 {
+					return fmt.Errorf("drain failed to upload %d batch(es)", failed)
+				}
 				return nil
 			}
-
-			e.flushAll(ctx, gw)
 		}
 	}
 }
@@ -286,15 +362,17 @@ func ApplyConfigToEngine(cfg *config.AppConfig, engine *Engine) {
 		storage.MaxFileSize = cfg.MaxMessageSize
 	}
 	// RefreshRateMs is the legacy alias for the base poll interval. An explicit
-	// MinPollMs below wins, matching the documented precedence.
+	// MinPollMs wins, matching the documented precedence.
+	basePoll := 0
 	if cfg.RefreshRateMs > 0 {
-		engine.SetPollRate(cfg.RefreshRateMs)
-		if cfg.MinPollMs == 0 {
-			engine.SetMinPollRate(cfg.RefreshRateMs)
-		}
+		basePoll = cfg.RefreshRateMs
 	}
 	if cfg.MinPollMs > 0 {
-		engine.SetMinPollRate(cfg.MinPollMs)
+		basePoll = cfg.MinPollMs
+	}
+	if basePoll > 0 {
+		engine.SetPollRate(basePoll)
+		engine.SetMinPollRate(basePoll)
 	}
 	if cfg.MaxPollMs > 0 {
 		engine.SetMaxPollRate(cfg.MaxPollMs)
@@ -360,7 +438,8 @@ func (e *Engine) flushLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-e.stopCh:
-			e.flushAll(ctx, gw)
+			// Drain owns the final flush; flushing here races the upload
+			// workers that are already draining their queue.
 			return
 		case <-timer.C:
 			e.flushAll(ctx, gw)
@@ -369,11 +448,30 @@ func (e *Engine) flushLoop(ctx context.Context) {
 	}
 }
 
-type muxKey struct {
-	BackendIdx uint8
+// enqueueGrace caps the post-cancel enqueue wait by the caller's deadline.
+func enqueueGrace(ctx context.Context, max time.Duration) time.Duration {
+	grace := max
+	if dl, ok := ctx.Deadline(); ok {
+		if remaining := time.Until(dl); remaining < grace {
+			grace = remaining
+		}
+	}
+	if grace < 0 {
+		return 0
+	}
+	return grace
 }
 
 func (e *Engine) flushAll(ctx context.Context, gzipWriter *gzip.Writer) {
+	e.flushMu.Lock()
+	defer e.flushMu.Unlock()
+	e.flushAllLocked(ctx, gzipWriter)
+}
+
+// flushAllLocked is flushAll for callers that already hold flushMu. Holding
+// the lock across the drain check prevents a concurrent flushAll from
+// extracting bytes between the check and the next iteration.
+func (e *Engine) flushAllLocked(ctx context.Context, gzipWriter *gzip.Writer) {
 	e.sessionMu.Lock()
 	sessions := make([]*Session, 0, len(e.sessions))
 	for _, s := range e.sessions {
@@ -401,8 +499,8 @@ func (e *Engine) flushAll(ctx context.Context, gzipWriter *gzip.Writer) {
 		}
 	}
 
-	muxes := make(map[muxKey][]Envelope)
-	muxSessions := make(map[muxKey][]*Session)
+	muxes := make(map[uint8][]Envelope)
+	muxSessions := make(map[uint8][]*Session)
 	var closedSessionIDs []string
 	var sessionsToWake []*Session
 
@@ -420,6 +518,7 @@ func (e *Engine) flushAll(ctx context.Context, gzipWriter *gzip.Writer) {
 		env := Envelope{
 			SessionID:  s.ID,
 			Seq:        seq,
+			Timestamp:  uint64(time.Now().UnixMilli()),
 			Payload:    payload,
 			Close:      closed,
 			TargetAddr: s.TargetAddr,
@@ -430,9 +529,8 @@ func (e *Engine) flushAll(ctx context.Context, gzipWriter *gzip.Writer) {
 			closedSessionIDs = append(closedSessionIDs, s.ID)
 		}
 
-		key := muxKey{BackendIdx: bidx}
-		muxes[key] = append(muxes[key], env)
-		muxSessions[key] = append(muxSessions[key], s)
+		muxes[bidx] = append(muxes[bidx], env)
+		muxSessions[bidx] = append(muxSessions[bidx], s)
 	}
 
 	for _, s := range sessionsToWake {
@@ -445,16 +543,21 @@ func (e *Engine) flushAll(ctx context.Context, gzipWriter *gzip.Writer) {
 		sessList := muxSessions[key]
 		remaining := mux
 		for len(remaining) > 0 {
+			// The filename is the AAD that binds every frame to this file.
+			filename, err := randomFilename(uploadPrefix(e.myDir))
+			if err != nil {
+				logger.Info("random filename error: %v", err)
+				return
+			}
+			aad := []byte(filename)
+
 			var buf bytes.Buffer
 			var consumed int
 			for _, env := range remaining {
-				select {
-				case <-ctx.Done():
-					return
-				default:
-				}
+				// Encode even with a canceled ctx: extracted bytes cannot be
+				// put back, and the enqueue below decides.
 				before := buf.Len()
-				if err := env.encodeWithCrypto(&buf, e.cryptoCfg, gzipWriter); err != nil {
+				if err := env.encodeWithCrypto(&buf, e.cryptoCfg, gzipWriter, aad); err != nil {
 					logger.Info("mux encode error: %v", err)
 					return
 				}
@@ -465,28 +568,49 @@ func (e *Engine) flushAll(ctx context.Context, gzipWriter *gzip.Writer) {
 				consumed++
 			}
 
-			// Tail padding: add random bytes up to safeUploadSize to
-			// disguise the true payload size from storage observers.
+			// Authenticated padding: hides the payload size, ends the file cleanly.
 			if e.PaddingSize > 0 {
-				padFile(&buf, e.PaddingSize, safeUploadSize())
+				if err := writePaddingFrame(&buf, e.cryptoCfg, e.PaddingSize, safeUploadSize(), aad); err != nil {
+					logger.Info("padding error: %v", err)
+				}
 			}
 
-			filename, err := randomFilename(uploadPrefix(e.myDir))
-			if err != nil {
-				logger.Info("random filename error: %v", err)
-				return
+			// Workers outlive a canceled ctx until Stop: allow a bounded grace,
+			// capped by the caller's drain deadline.
+			sendCtx := ctx
+			cancelSend := func() {}
+			if ctx.Err() != nil {
+				sendCtx, cancelSend = context.WithTimeout(
+					context.WithoutCancel(ctx),
+					enqueueGrace(ctx, shutdownEnqueueGrace),
+				)
 			}
-
-			select {
-			case e.uploadJobs <- uploadJob{
+			e.uploadPending.Add(1)
+			job := uploadJob{
 				filename:   filename,
 				data:       buf.Bytes(),
-				backendIdx: key.BackendIdx,
+				backendIdx: key,
 				sessions:   sessList,
-			}:
-			case <-ctx.Done():
-				return
-			case <-e.stopCh:
+			}
+			dropped := false
+			// Prefer a ready send: select would otherwise pick stopCh at random.
+			select {
+			case e.uploadJobs <- job:
+			default:
+				select {
+				case e.uploadJobs <- job:
+				case <-sendCtx.Done():
+					dropped = true
+				case <-e.stopCh:
+					dropped = true
+				}
+			}
+			// Cancel now, not deferred: one timer per batch.
+			cancelSend()
+			if dropped {
+				e.uploadPending.Add(-1)
+				e.uploadDropped.Add(1)
+				logger.Warn("upload dropped during shutdown: %s (%d bytes)", filename, buf.Len())
 				return
 			}
 			remaining = remaining[consumed:]
@@ -584,9 +708,8 @@ func (e *Engine) pollLoop(ctx context.Context) {
 					continue
 				}
 
-				// GC: delete stale files never picked up (e.g. left behind by
-				// a dead peer) so storage stays bounded.
-				if time.Since(entry.ModTime) > 5*time.Minute {
+				// GC undeliverable files (dead peer): keeps storage bounded.
+				if time.Since(entry.ModTime) > staleFileTTL {
 					if err := e.backend.Delete(ctx, entry.Filename); err != nil {
 						logger.Info("GC delete error %s: %v", entry.Filename, err)
 					}
@@ -678,9 +801,15 @@ func (e *Engine) RemoveSession(id string) {
 	e.closedSessions[id] = time.Now()
 	e.closedSessionsMu.Unlock()
 
+	s := e.sessions[id]
 	delete(e.sessions, id)
 	count := len(e.sessions)
 	e.sessionMu.Unlock()
+
+	// Close it: blocked readers/writers must not hang forever.
+	if s != nil {
+		s.Close()
+	}
 
 	logger.Info("Engine: Session %s removed (Total now: %d)", id, count)
 
@@ -703,7 +832,7 @@ func (e *Engine) gcLoop(ctx context.Context) {
 		case <-ticker.C:
 			e.closedSessionsMu.Lock()
 			for id, t := range e.closedSessions {
-				if time.Since(t) > 30*time.Second {
+				if time.Since(t) > tombstoneTTL {
 					delete(e.closedSessions, id)
 				}
 			}
@@ -741,6 +870,7 @@ func (e *Engine) uploadWorker(ctx context.Context) {
 				return
 			}
 			e.processUploadJob(ctx, job)
+			e.uploadPending.Add(-1)
 		}
 	}
 }
@@ -758,6 +888,7 @@ func (e *Engine) drainUploadJobs(ctx context.Context) {
 				return
 			}
 			e.processUploadJob(dctx, job)
+			e.uploadPending.Add(-1)
 		default:
 			return
 		}
@@ -806,9 +937,8 @@ func (e *Engine) processUploadJob(ctx context.Context, job uploadJob) {
 	}
 	if err != nil {
 		logger.Info("upload error %s (backend %d): %v — trying fallback backend", job.filename, job.backendIdx, err)
-		// The pinned backend is unhealthy (429 cooldown, open breaker,
-		// 5xx, ...). The payload was already extracted from the session
-		// buffer, so try any other backend instead of dropping it.
+		// The pinned backend is unhealthy (429, open breaker, 5xx): try
+		// another one instead of dropping an already-extracted payload.
 		newIdx, fallbackErr := e.backend.UploadAny(ctx, job.filename, bytes.NewReader(job.data))
 		if fallbackErr == nil {
 			logger.Info("upload fallback succeeded %s → backend %d", job.filename, newIdx)
@@ -823,6 +953,7 @@ func (e *Engine) processUploadJob(ctx context.Context, job uploadJob) {
 			return
 		}
 		logger.Info("upload fallback also failed %s: %v", job.filename, fallbackErr)
+		e.uploadFailed.Add(1)
 	}
 }
 
@@ -952,30 +1083,4 @@ func pollPrefix(myDir Direction) string {
 		return "s"
 	}
 	return "r"
-}
-
-// padFile appends random bytes to buf up to a bucket boundary with
-// random slack, capping at maxSize to respect upload limits.
-func padFile(buf *bytes.Buffer, bucket, maxSize int) {
-	if buf.Len() >= maxSize {
-		return
-	}
-	// Always pad: when remain==0 (exact bucket multiple) we pad to the
-	// next bucket boundary + random slack, to avoid leaking alignment.
-	padLen := bucket - (buf.Len() % bucket)
-	var r [1]byte
-	if _, err := rand.Read(r[:]); err != nil {
-		logger.Info("padding rand read error: %v", err)
-	}
-	padLen += int(r[0])
-	if buf.Len()+padLen > maxSize {
-		padLen = maxSize - buf.Len()
-	}
-	if padLen > 0 {
-		pad := make([]byte, padLen)
-		if _, err := rand.Read(pad); err != nil {
-			logger.Info("padding rand read error: %v", err)
-		}
-		buf.Write(pad)
-	}
 }

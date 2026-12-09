@@ -19,7 +19,6 @@ import android.text.TextPaint
 import android.text.method.LinkMovementMethod
 import android.text.style.ClickableSpan
 import android.text.style.ForegroundColorSpan
-import android.util.Base64
 import android.util.Log
 import android.view.View
 import android.view.WindowManager
@@ -66,6 +65,9 @@ internal const val DEFAULT_LISTEN_ADDR = "127.0.0.1:1080"
 private const val MINUTE_MS = 60_000L
 private const val HOUR_MS = 3_600_000L
 
+/** Persisted UI preferences, read off the main thread on startup. */
+private data class SavedPrefs(val manualMode: Boolean, val bootAutostart: Boolean, val configUri: String?)
+
 class MainActivity : AppCompatActivity() {
 
     private val proxyManager: ProxyManager by lazy {
@@ -89,6 +91,7 @@ class MainActivity : AppCompatActivity() {
     private var lastStatus: ProxyState.Status? = null
     private var lastError: ProxyState.ErrorKind? = null
     private var clipboardOffered = false
+    private var prefsReady = false
 
     private val notifPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -129,6 +132,9 @@ class MainActivity : AppCompatActivity() {
                 Log.w(TAG, "takePersistableUriPermission failed for $uri", e)
             }
             PrefsStore.get(this).edit { putString(PrefsStore.PREF_URI, uri.toString()) }
+            // The typed password belongs to the previous config; keeping it
+            // would make the next start fail with a confusing decrypt error.
+            binding.passwordInput.text?.clear()
             refreshFileInfo(uri)
             refreshStartEnabled()
         }
@@ -153,11 +159,12 @@ class MainActivity : AppCompatActivity() {
         ViewCompat.setOnApplyWindowInsetsListener(binding.root) { v, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+            val cutout = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
             v.updatePadding(
-                left = bars.left,
-                top = bars.top,
-                right = bars.right,
-                bottom = maxOf(bars.bottom, ime.bottom)
+                left = maxOf(bars.left, cutout.left),
+                top = maxOf(bars.top, cutout.top),
+                right = maxOf(bars.right, cutout.right),
+                bottom = maxOf(bars.bottom, ime.bottom, cutout.bottom)
             )
             WindowInsetsCompat.CONSUMED
         }
@@ -189,15 +196,7 @@ class MainActivity : AppCompatActivity() {
             }
             binding.advancedArrow.rotation = if (advancedExpanded) 180f else 0f
         }
-        if (savedInstanceState == null) {
-            isManualMode = PrefsStore.get(this).getBoolean(PrefsStore.PREF_MODE_MANUAL, false)
-        }
-
-        if (isManualMode) {
-            binding.fileSection.visibility = View.GONE
-            binding.manualSection.visibility = View.VISIBLE
-            binding.modeToggle.check(R.id.modeManual)
-        }
+        applyManualModeUi()
         proxyManager.loadDraft()?.let { draft ->
             binding.webdavUrlInput.setText(draft.url)
             binding.webdavLoginInput.setText(draft.login)
@@ -214,23 +213,11 @@ class MainActivity : AppCompatActivity() {
 
         binding.listenAddrInput.setText(DEFAULT_LISTEN_ADDR)
 
-        binding.bootSwitch.isChecked =
-            PrefsStore.get(this).getBoolean(PrefsStore.PREF_BOOT_AUTOSTART, false)
-
         setupListeners()
-
-        val savedUri = PrefsStore.get(this).getString(PrefsStore.PREF_URI, null)
-        if (savedUri != null) {
-            fileUri = savedUri.toUri()
-            fileUri?.let { refreshFileInfo(it) }
-        }
 
         // Never render the master password; it is loaded from encrypted prefs
         // internally when the field is left empty.
         binding.passwordInput.setText("")
-        updateForgetPasswordVisibility()
-        updateConfigUi()
-        updateStartHint()
 
         ViewCompat.setStateDescription(
             binding.advancedHeader,
@@ -244,24 +231,76 @@ class MainActivity : AppCompatActivity() {
         )
         applyLogExpandedState()
 
+        // The first EncryptedSharedPreferences access hits the Keystore and
+        // disk, so keep it off the main thread and start prefs-dependent UI
+        // only once it completes.
         lifecycleScope.launch {
-            repeatOnLifecycle(Lifecycle.State.STARTED) {
-                launch { proxyManager.state.collectLatest { state -> render(state) } }
-                launch { proxyManager.pollLoop() }
-                launch {
-                    while (true) {
-                        delay(1_000)
-                        val state = proxyManager.state.value
-                        if (_binding != null && state.status == ProxyState.Status.RUNNING) {
-                            updateRuntimeStats(state)
+            val saved = withContext(Dispatchers.IO) {
+                runCatching { readSavedPrefs() }.getOrElse { e ->
+                    Log.w(TAG, "saved prefs unavailable", e)
+                    SavedPrefs(false, false, null)
+                }
+            }
+            if (_binding == null) return@launch
+            applySavedPrefs(saved, restoreManualMode = savedInstanceState == null)
+            updateForgetPasswordVisibility()
+            updateConfigUi()
+            updateStartHint()
+            prefsReady = true
+            maybeOfferClipboardImport()
+
+            launch {
+                repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    launch { proxyManager.state.collectLatest { state -> render(state) } }
+                    launch { proxyManager.pollLoop() }
+                    launch {
+                        while (true) {
+                            delay(1_000)
+                            val state = proxyManager.state.value
+                            if (_binding != null && state.status == ProxyState.Status.RUNNING) {
+                                updateRuntimeStats(state)
+                            }
                         }
                     }
                 }
             }
-        }
 
-        if (savedInstanceState == null) {
-            handleIntent(intent)
+            if (savedInstanceState == null) {
+                handleIntent(intent)
+            }
+        }
+    }
+
+    private fun readSavedPrefs(): SavedPrefs {
+        val prefs = PrefsStore.get(this)
+        return SavedPrefs(
+            manualMode = prefs.getBoolean(PrefsStore.PREF_MODE_MANUAL, false),
+            bootAutostart = prefs.getBoolean(PrefsStore.PREF_BOOT_AUTOSTART, false),
+            configUri = prefs.getString(PrefsStore.PREF_URI, null)
+        )
+    }
+
+    private fun applySavedPrefs(saved: SavedPrefs, restoreManualMode: Boolean) {
+        if (restoreManualMode) {
+            isManualMode = saved.manualMode
+            applyManualModeUi()
+        }
+        if (binding.bootSwitch.isChecked != saved.bootAutostart) {
+            binding.bootSwitch.isChecked = saved.bootAutostart
+        }
+        if (saved.configUri != null && fileUri == null) {
+            fileUri = saved.configUri.toUri()
+            fileUri?.let { refreshFileInfo(it) }
+        }
+    }
+
+    private fun applyManualModeUi() {
+        if (isManualMode) {
+            binding.fileSection.visibility = View.GONE
+            binding.manualSection.visibility = View.VISIBLE
+            if (binding.modeToggle.checkedButtonId != R.id.modeManual) {
+                binding.modeToggle.check(R.id.modeManual)
+            }
         }
     }
 
@@ -271,7 +310,7 @@ class MainActivity : AppCompatActivity() {
         // returned) — reflect it instead of showing "Stopped".
         proxyManager.reconcile()
         proxyManager.retestIfStale()
-        maybeOfferClipboardImport()
+        if (prefsReady) maybeOfferClipboardImport()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -549,7 +588,8 @@ class MainActivity : AppCompatActivity() {
     private fun stopProxyService() {
         // Engine may be alive from a non-UI start; never orphan it.
         lifecycleScope.launch(Dispatchers.IO) {
-            if (Flowdavmobile.getStatus()?.running == true) return@launch
+            val status = Flowdavmobile.getStatus()
+            if (isProxyActive(status?.running == true, status?.starting == true)) return@launch
             withContext(Dispatchers.Main) {
                 stopService(Intent(this@MainActivity, ProxyService::class.java))
                 proxyServiceStarted = false
@@ -797,6 +837,8 @@ class MainActivity : AppCompatActivity() {
 
         ProxyState.ErrorKind.LISTEN_FAILED -> R.string.hint_check_listen
 
+        ProxyState.ErrorKind.STOPPED -> null
+
         ProxyState.ErrorKind.RUNTIME,
         ProxyState.ErrorKind.ALREADY_RUNNING,
         ProxyState.ErrorKind.FAILED_START,
@@ -922,6 +964,8 @@ class MainActivity : AppCompatActivity() {
             ProxyState.ErrorKind.CONFIG_OPEN -> R.string.error_config_open
 
             ProxyState.ErrorKind.FAILED_START -> R.string.error_failed_start
+
+            ProxyState.ErrorKind.STOPPED -> R.string.status_stopped
 
             ProxyState.ErrorKind.NONE,
             ProxyState.ErrorKind.UNKNOWN -> R.string.error_unknown
@@ -1120,13 +1164,32 @@ class MainActivity : AppCompatActivity() {
                     Uri::class.java
                 )
                 if (stream != null) {
-                    // Shared file (e.g. a .json from the Files app).
+                    // A shared file may be text (link/JSON) or a binary
+                    // .json.enc: choose before importing, so neither path
+                    // round-trips the other through the wrong decoder.
                     clipboardOffered = true
-                    val bytes = ContentResolverConfigReader(this).read(stream).getOrNull()
-                    if (bytes != null) {
-                        offerImport(bytes.toString(Charsets.UTF_8), getString(R.string.import_source_shared))
-                    } else {
-                        snack(R.string.config_read_failed)
+                    lifecycleScope.launch {
+                        val (bytes, name) = withContext(Dispatchers.IO) {
+                            val read = ContentResolverConfigReader(this@MainActivity)
+                                .read(stream)
+                                .getOrNull()
+                            read to getDisplayName(stream)
+                        }
+                        _binding ?: return@launch
+                        if (bytes == null) {
+                            snack(R.string.config_read_failed)
+                            return@launch
+                        }
+                        val payload = SharedImport.choose(
+                            bytes,
+                            ConfigImport::decodeText,
+                            ConfigImport.looksLikeEncryptedConfig(name)
+                        )
+                        if (payload != null) {
+                            offerImportBytes(payload, getString(R.string.import_source_shared))
+                        } else {
+                            snackInvalidImport(getString(R.string.import_source_shared))
+                        }
                     }
                 } else {
                     val text = intent.getStringExtra(Intent.EXTRA_TEXT)
@@ -1139,16 +1202,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /**
-     * Imports config bytes from a flowdav:// URI or raw JSON text: stores
-     * them in app-private storage and selects them as the active config.
-     * @return true when the payload was recognized and stored.
-     */
-    private fun importConfigText(text: String) {
+    /** Stores config bytes in app-private storage and selects them. */
+    private fun importConfigBytes(bytes: ByteArray) {
         lifecycleScope.launch {
             // The IO worker hands back the URI; the UI thread owns fileUri.
             val storedUri = withContext(Dispatchers.IO) {
-                val bytes = decodeImport(text) ?: return@withContext null
                 if (bytes.isEmpty() || bytes.size > ContentResolverConfigReader.MAX_CONFIG_BYTES) {
                     return@withContext null
                 }
@@ -1168,32 +1226,15 @@ class MainActivity : AppCompatActivity() {
             _binding ?: return@launch
             if (storedUri != null) {
                 fileUri = storedUri
+                // A newly imported config has its own master password.
+                LastRunStore.forgetPassword(this@MainActivity)
+                binding.passwordInput.text?.clear()
+                updatePasswordVisibility()
+                updateForgetPasswordVisibility()
                 refreshFileInfo(storedUri)
                 refreshStartEnabled()
                 snack(R.string.config_imported, Snackbar.LENGTH_SHORT)
             }
-        }
-    }
-
-    private fun decodeImport(text: String): ByteArray? {
-        val trimmed = text.trim()
-        if (trimmed.isEmpty()) return null
-        // getQueryParameter throws on malformed percent-encoding (undocumented
-        // but real); input comes from outside the app — never crash the UI.
-        return runCatching {
-            when {
-                trimmed.startsWith("flowdav://") -> {
-                    val data = trimmed.toUri().getQueryParameter("data") ?: return null
-                    Base64.decode(data, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
-                }
-
-                trimmed.startsWith("{") -> trimmed.toByteArray(Charsets.UTF_8)
-
-                else -> null
-            }
-        }.getOrElse { e ->
-            Log.w(TAG, "malformed import payload", e)
-            null
         }
     }
 
@@ -1203,23 +1244,37 @@ class MainActivity : AppCompatActivity() {
      * WebDAV host, so a malicious config cannot silently replace the active one.
      */
     private fun offerImport(text: String, source: String) {
-        val bytes = decodeImport(text)
-        if (bytes == null || bytes.isEmpty() || bytes.size > ContentResolverConfigReader.MAX_CONFIG_BYTES) {
-            // Non-QR sources are not failures of scanning; blame the payload.
-            val res = if (source == getString(R.string.import_source_qr)) {
-                R.string.qr_import_failed
-            } else {
-                R.string.import_payload_invalid
-            }
-            snack(res)
+        val bytes = ConfigImport.decodeText(text)
+        if (bytes == null) {
+            snackInvalidImport(source)
+            return
+        }
+        offerImportBytes(bytes, source)
+    }
+
+    /** Same confirmation flow for payloads that arrive as raw bytes. */
+    private fun offerImportBytes(bytes: ByteArray, source: String) {
+        if (bytes.isEmpty() || bytes.size > ContentResolverConfigReader.MAX_CONFIG_BYTES) {
+            snackInvalidImport(source)
             return
         }
         MaterialAlertDialogBuilder(this)
             .setTitle(R.string.import_confirm_title)
             .setMessage(getString(R.string.import_confirm_body, source, configDescription(bytes)))
-            .setPositiveButton(R.string.import_action) { _, _ -> importConfigText(text) }
+            .setPositiveButton(R.string.import_action) { _, _ -> importConfigBytes(bytes) }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
+    }
+
+    private fun snackInvalidImport(source: String) {
+        // Only a QR scan can fail at scanning; for every other source the
+        // payload itself is invalid.
+        val res = if (source == getString(R.string.import_source_qr)) {
+            R.string.qr_import_failed
+        } else {
+            R.string.import_payload_invalid
+        }
+        snack(res)
     }
 
     private fun configDescription(bytes: ByteArray): String {
@@ -1229,13 +1284,30 @@ class MainActivity : AppCompatActivity() {
             return getString(R.string.import_confirm_encrypted)
         }
         val webdav = json.optJSONObject("webdav")
-        val backend = webdav?.optJSONArray("backends")?.optJSONObject(0) ?: webdav
-        val url = backend?.optString("url").orEmpty()
-        val host = runCatching { url.toUri().host }.getOrNull()
-        return if (!host.isNullOrBlank()) {
-            getString(R.string.import_confirm_host, host)
+            ?: return getString(R.string.import_confirm_unverified)
+        // Show every backend: a multi-backend config routes traffic through
+        // all of them, so confirming only the first host would be misleading.
+        val backends = webdav.optJSONArray("backends")
+        val entries = if (backends != null) {
+            (0 until backends.length()).mapNotNull { backends.optJSONObject(it) }
         } else {
-            getString(R.string.import_confirm_unverified)
+            listOf(webdav)
+        }
+        val hosts = entries
+            .mapNotNull { runCatching { it.optString("url").toUri().host }.getOrNull() }
+            .filter { it.isNotBlank() }
+            .distinct()
+        if (hosts.isEmpty()) {
+            return getString(R.string.import_confirm_unverified)
+        }
+        val basePath = entries
+            .mapNotNull { it.optString("base_path").takeIf(String::isNotBlank) }
+            .distinct()
+            .singleOrNull()
+        return if (basePath != null) {
+            getString(R.string.import_confirm_host_path, hosts.joinToString(", "), basePath)
+        } else {
+            getString(R.string.import_confirm_host, hosts.joinToString(", "))
         }
     }
 

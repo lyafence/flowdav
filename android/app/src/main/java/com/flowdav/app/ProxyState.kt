@@ -22,6 +22,7 @@ data class ProxyState(
         INVALID_CONFIG("invalid_config"),
         INVALID_KEY("invalid_key"),
         ALREADY_RUNNING("already_running"),
+        STOPPED("stopped"),
         STORAGE_INIT("storage_init"),
         LISTEN_FAILED("listen_failed"),
         RUNTIME("runtime"),
@@ -35,6 +36,15 @@ data class ProxyState(
             fun fromCode(code: String?): ErrorKind = entries.firstOrNull { it.code == code } ?: UNKNOWN
         }
     }
+}
+
+/** A start in progress is active: stopping it would cancel a legitimate boot/tile start. */
+internal fun isProxyActive(running: Boolean, starting: Boolean): Boolean = running || starting
+
+/** Error kind for a start that returned success but is not running; null means a clean stop. */
+internal fun startFailureKind(errorCode: String?, deferredCode: String?): ProxyState.ErrorKind? {
+    val code = errorCode?.ifEmpty { null } ?: deferredCode?.ifEmpty { null } ?: return null
+    return ProxyState.ErrorKind.fromCode(code)
 }
 
 /** Last tunnel self-test verdict; owned by ProxyManager so it survives recreation. */

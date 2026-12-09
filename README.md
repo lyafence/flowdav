@@ -2,7 +2,7 @@
 
 A lightweight SOCKS5 proxy that uses WebDAV as a transport layer. Route your traffic through your home internet connection when connected to public Wi-Fi (cafe, hotel, etc.) by using WebDAV storage as an intermediary.
 
-![Go](https://img.shields.io/badge/go-1.27.3-blue)
+![Go](https://img.shields.io/badge/go-1.27.5-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![Release](https://img.shields.io/github/v/release/lyafence/flowdav)
 
@@ -15,7 +15,7 @@ A lightweight SOCKS5 proxy that uses WebDAV as a transport layer. Route your tra
 - **Rate-limit protection** — HTTP 429 triggers separate cooldown, sessions auto-migrate to another backend
 - **Multi-account rotation** — random session assignment, round-robin upload fallback across independent backends
 - **DNS leak protection** — raw resolver on the client side, UDP explicitly blocked
-- **Config encryption** — PBKDF2 + AES-256-GCM, secrets never stored in plaintext
+- **Config encryption (optional, `-e`)** — PBKDF2 + AES-256-GCM; plaintext configs contain secrets and must be protected
 - **QR config import** — `-e --qr` prints a scannable code; the Android app imports it in one tap (no secrets in plaintext, only the encrypted config)
 - **Connection test** — the Android app can verify the tunnel end to end. Its final (informational) stage probes a shuffled list of public IP-echo services *through the tunnel* and shows the server's exit IP; the deterministic verdict comes from the storage round-trip
 
@@ -98,17 +98,30 @@ openssl rand -base64 32  # hmac_key
 
 Required: `webdav.url` (or `webdav.backends`), `enc_key`, `hmac_key`. `webdav.login` and `webdav.token` are required only if the WebDAV server needs authentication. See the [Config Reference](#config-reference) for all optional fields.
 
+### Client and server must run the same version
+
+The wire format is versioned, and version 2 (current) is **not compatible** with
+older releases: frames are bound to the file they were written to, and every
+envelope carries a timestamp. Upgrading only one side leaves the tunnel silent —
+the peer logs a decode error and drops the packets. Upgrade client and server
+together, and do not run different releases against the same `base_path`.
+
 ### Strict config validation
 
 Configs with unknown JSON fields are rejected. This catches typos such as
 `socks5_username` (correct: `socks5_user`) before they can silently disable a setting, but it also means
 extra/legacy keys must be removed when upgrading. The error looks like
 `json: unknown field "socks5_username"`. The same validation runs for `-c`,
-`-s`, and `-e` (before the `.enc` file is written).
+`-s`, and `-e` (before the `.enc` file is written). Negative durations
+(`refresh_rate_ms`, `min_poll_ms`, `max_poll_ms`, `flush_rate_ms`,
+`idle_timeout_ms`, `hold_ms`) are rejected; omit the field or use `0` instead.
 
 ### Multi-backend
 
-Replace the single backend with a `backends` array for account rotation:
+Replace the single backend with a `backends` array for account rotation.
+Connection fields are per backend: `webdav.login`, `webdav.token` and
+`webdav.base_path` at the top level are rejected when `backends` is present,
+because they would be silently ignored.
 
 ```json
 {
@@ -185,11 +198,11 @@ docker run --rm -v ./config.json.enc:/app/configs/config.json.enc \
 | `flush_rate_ms` | int | `500` | ✓ | ✓ | Flush interval |
 | `max_sessions` | int | `0` (∞) | | ✓ | Max concurrent server-side WebDAV sessions (clients use `max_connections`) |
 | `idle_timeout_ms` | int | `10000` | ✓ | ✓ | Session idle timeout (ms); 0 = default 10s |
-| `max_message_size` | int | `16777216` | ✓ | ✓ | Max payload (bytes), capped at 1GB |
+| `max_message_size` | int | `16777216` | ✓ | ✓ | Max payload (bytes), minimum 65536, capped at 1GB |
 | `tls_fingerprint` | string | `""` (Chrome 133) | ✓ | ✓ | TLS fingerprint profile (`chrome`, `chrome_auto`) |
-| `padding_size` | int | `0` (off) | ✓ | ✓ | Tail padding bucket size (bytes); hides exact payload size from storage observer. Adds overhead; try `4096` or `16384` with public WebDAV providers. |
+| `padding_size` | int | `0` (off) | ✓ | ✓ | Tail padding bucket size (bytes); hides exact payload size from storage observer. Adds overhead; try `4096` or `16384` with public WebDAV providers. When enabled, must be at least `64`. |
 | `hold_ms` | int | `0` (off) | | ✓ | Max server-side random delay before flushing (ms). Adds latency. |
-| `health_port` | string | `""` | ✓ | ✓ | Health endpoint (`host:port`) |
+| `health_port` | string | `""` | ✓ | ✓ | Health endpoint (`host:port`); must be loopback (`127.0.0.1`, `localhost`, `[::1]`) |
 
 Client-only fields (`listen_addr`, `socks5_user`, `socks5_pass`, `max_connections`) are absent from server configs. Unset fields use defaults. `socks5_user` and `socks5_pass` must be set together — a partial pair is rejected, since it would silently disable SOCKS5 authentication.
 
@@ -215,7 +228,7 @@ Both the client and server support an optional HTTP health endpoint. Set `health
 }
 ```
 
-- `active_sessions` / `closed_sessions` — current and completed WebDAV sessions.
+- `active_sessions` / `closed_sessions` — active sessions, and recently closed ones kept as tombstones (10 min) to ignore delayed packets and replayed files (not a cumulative counter).
 - `upload_retries` / `download_retries` — cumulative storage retry counters (reset on restart).
 - `tx_queue_bytes` / `tx_queue_sessions` — transmit buffer backpressure: how much data is waiting to be uploaded.
 - `backends` — per-backend health for multi-WebDAV setups (circuit breaker + rate-limit state). Omitted for single-backend configs.
@@ -236,6 +249,8 @@ Both the client and server support an optional HTTP health endpoint. Set `health
 - **"json: unknown field ..."** — remove the extra/typo key from the config; strict parsing rejects unknown fields for `-c`, `-s`, and `-e`.
 - **"Failed to load config"** — if the file is encrypted, use `-p` flag or `FLOWDAV_PASSWORD` env var. If not, check the JSON syntax.
 - **Connection resets during active browsing** — enable debug logging with `-l debug` to see session-level errors.
+- **Tunnel stopped working after an upgrade** — client and server must run the same release; see [Client and server must run the same version](#client-and-server-must-run-the-same-version).
+- **Tunnel accepts nothing, server logs `dropping stale/replayed session`** — the two clocks differ by more than 5 minutes. Sync both machines (NTP) and retry; fresh sessions are rejected while the skew lasts.
 - **Android: proxy stops in the background** — allow the app to ignore battery optimizations (prompted on first start) and enable "Start on boot" in the Advanced section.
 
 ## Android

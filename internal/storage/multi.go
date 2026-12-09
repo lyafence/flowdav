@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	neturl "net/url"
+	"os"
 	"sync"
 	"time"
 
@@ -36,8 +37,9 @@ func (h *backendHealth) isRateLimited() bool {
 	return time.Now().Before(h.rateLimitedUntil)
 }
 
-// MultiBackend wraps multiple Backend instances with round-robin session assignment,
-// circuit breaker (3 failures → 30s cooldown), and separate 60s rate-limit cooldown.
+// MultiBackend wraps multiple Backend instances with round-robin upload
+// fallback (session assignment is random, see socks5.go), a circuit breaker
+// (3 failures → 30s cooldown), and a separate 60s rate-limit cooldown.
 type MultiBackend struct {
 	backends  []Backend
 	health    []backendHealth
@@ -75,6 +77,10 @@ func (m *MultiBackend) isAvailable(idx int) (ok bool, resetNow bool) {
 
 func (m *MultiBackend) recordFailure(idx int, err error) {
 	if idx >= len(m.health) {
+		return
+	}
+	// A canceled or timed-out call is caller-side shutdown, not a backend fault.
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return
 	}
 	h := &m.health[idx]
@@ -182,6 +188,13 @@ func (m *MultiBackend) ListQuery(ctx context.Context, prefix string) ([]FileEntr
 		}
 		attempted++
 		files, err := be.ListQuery(ctx, prefix)
+		m.mu.Lock()
+		if err != nil {
+			m.recordFailure(i, err)
+		} else {
+			m.recordSuccess(i)
+		}
+		m.mu.Unlock()
 		if err != nil {
 			logger.Info("MultiBackend: backend[%d] ListQuery error: %v", i, err)
 			errs = append(errs, err)
@@ -199,6 +212,8 @@ func (m *MultiBackend) ListQuery(ctx context.Context, prefix string) ([]FileEntr
 }
 
 func (m *MultiBackend) Download(ctx context.Context, filename string) (io.ReadCloser, error) {
+	var errs []error
+	skipped := 0
 	for i, be := range m.backends {
 		m.mu.Lock()
 		ok, expired := m.isAvailable(i)
@@ -207,16 +222,41 @@ func (m *MultiBackend) Download(ctx context.Context, filename string) (io.ReadCl
 		}
 		m.mu.Unlock()
 		if !ok {
+			skipped++
 			logger.Info("MultiBackend: backend[%d] unavailable (circuit open), skipping download", i)
 			continue
 		}
 		rc, err := be.Download(ctx, filename)
+		m.mu.Lock()
+		if err == nil {
+			m.recordSuccess(i)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			m.recordFailure(i, err)
+		}
+		m.mu.Unlock()
 		if err == nil {
 			return rc, nil
 		}
+		errs = append(errs, err)
 		logger.Info("MultiBackend: backend[%d] Download %s error: %v", i, filename, err)
 	}
-	return nil, errors.New("file not found in any backend")
+	// Only claim "not found" when every backend said so, and never chain
+	// os.ErrNotExist for an outage: callers treat it as final and skip retries.
+	var real []error
+	for _, err := range errs {
+		if !errors.Is(err, os.ErrNotExist) {
+			real = append(real, err)
+		}
+	}
+	if len(real) > 0 {
+		return nil, fmt.Errorf("download %s failed on all backends: %w", filename, errors.Join(real...))
+	}
+	if len(m.backends) == 0 || skipped > 0 {
+		// A skipped backend (open breaker or rate-limit cooldown) was never
+		// asked, so "not found" would be a guess, not a result.
+		return nil, ErrBackendUnavailable
+	}
+	return nil, fmt.Errorf("file not found in any backend: %w", os.ErrNotExist)
 }
 
 func (m *MultiBackend) Delete(ctx context.Context, filename string) error {
@@ -266,7 +306,11 @@ func (m *MultiBackend) DownloadByIndex(ctx context.Context, filename string, idx
 
 	m.mu.Lock()
 	if err != nil {
-		m.recordFailure(resolved, err)
+		// A missing file is not a backend failure: after a 429 failover it
+		// may live on another backend.
+		if !errors.Is(err, os.ErrNotExist) {
+			m.recordFailure(resolved, err)
+		}
 	} else {
 		m.recordSuccess(resolved)
 	}

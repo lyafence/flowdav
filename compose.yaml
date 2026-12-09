@@ -1,5 +1,5 @@
 x-webdav: &webdav
-  image: docker.io/rclone/rclone:1.75.2
+  image: docker.io/rclone/rclone:1.76.0@sha256:7cbeec24a44f206067597c0368be4de90ae19a64d5113c7d1938bd737a81e466
   mem_limit: 64m
   command: serve webdav /data --addr 0.0.0.0:8080 --user test --pass test
   restart: unless-stopped
@@ -14,7 +14,7 @@ x-webdav: &webdav
 
 x-flowdav: &flowdav
   image: localhost/flowdav:latest
-  stop_grace_period: 10s
+  stop_grace_period: 35s
   # Test stand only: production sizing depends on max_connections/max_message_size.
   mem_limit: 64m
   restart: unless-stopped
@@ -81,7 +81,7 @@ services:
       - ./configs/flowdav_test.json:/app/configs/flowdav_test.json:Z
     command: flowdav -c /app/configs/flowdav_test.json
     ports:
-      - "11080:1080"
+      - "127.0.0.1:11080:1080"
     healthcheck: *flowdav-health
 
   # Multi-backend WebDAV tests
@@ -116,7 +116,7 @@ services:
       - ./configs/flowdav_test_multi.json:/app/configs/flowdav_test_multi.json:Z
     command: flowdav -c /app/configs/flowdav_test_multi.json
     ports:
-      - "11081:1080"
+      - "127.0.0.1:11081:1080"
     healthcheck: *flowdav-health
 
 networks:

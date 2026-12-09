@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -190,7 +191,13 @@ func TestProcessDownloadMaxSessions(t *testing.T) {
 	engine := NewEngine(be, false, nil) // myDir = DirRes (server side)
 	engine.SetMaxSessions(1)
 	engine.SetPollRate(50)
-	engine.OnNewSession = func(string, string, *Session) {}
+	var mu sync.Mutex
+	var created []string
+	engine.OnNewSession = func(id, _ string, _ *Session) {
+		mu.Lock()
+		created = append(created, id)
+		mu.Unlock()
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -219,11 +226,71 @@ func TestProcessDownloadMaxSessions(t *testing.T) {
 
 	engine.Stop()
 
-	engine.sessionMu.RLock()
-	n := len(engine.sessions)
-	engine.sessionMu.RUnlock()
-	if n != 1 {
-		t.Errorf("expected exactly 1 session with MaxSessions=1, got %d", n)
+	// Stop waits for the download worker, so both envelopes have been
+	// processed by now. Count creations instead of map entries: Stop also
+	// closes (and the final flush removes) the surviving session.
+	mu.Lock()
+	defer mu.Unlock()
+	if len(created) != 1 || created[0] != "sess-max-1" {
+		t.Errorf("expected only sess-max-1 to be created with MaxSessions=1, got %v", created)
+	}
+}
+
+// TestProcessDownloadRejectsStaleReplay verifies a captured file replayed
+// outside the clock-skew window cannot create a session, and its ID is
+// tombstoned so the rest of the file is ignored too.
+func TestProcessDownloadRejectsStaleReplay(t *testing.T) {
+	raw, err := (&Envelope{
+		SessionID:  "sess-replayed",
+		Seq:        0,
+		Timestamp:  uint64(time.Now().Add(-time.Hour).UnixMilli()),
+		TargetAddr: "10.0.0.1:443",
+	}).MarshalBinary()
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	be := &envelopeBackend{rc: io.NopCloser(bytes.NewReader(raw))}
+	engine := NewEngine(be, false, nil)
+	var mu sync.Mutex
+	created := 0
+	engine.OnNewSession = func(string, string, *Session) {
+		mu.Lock()
+		created++
+		mu.Unlock()
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	engine.Start(ctx)
+	engine.downloadPool.Submit(downloadJob{filename: "replay.bin", backendIdx: 0}, engine.stopCh)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		be.mu.Lock()
+		processed := len(be.deleted) > 0
+		be.mu.Unlock()
+		if processed {
+			break
+		}
+		if time.Now().After(deadline) {
+			engine.Stop()
+			t.Fatal("timed out waiting for the replay file to be processed")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	engine.Stop()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if created != 0 {
+		t.Errorf("stale replay created %d session(s)", created)
+	}
+
+	engine.closedSessionsMu.Lock()
+	_, tombstoned := engine.closedSessions["sess-replayed"]
+	engine.closedSessionsMu.Unlock()
+	if !tombstoned {
+		t.Error("replayed session ID was not tombstoned")
 	}
 }
 
@@ -276,6 +343,77 @@ func TestRetryStorageStopsOnRateLimit(t *testing.T) {
 	}
 	if !storage.IsRateLimited(err) {
 		t.Errorf("retryStorage must return the 429 so callers can trigger fallback, got %v", err)
+	}
+}
+
+type notFoundDownloadBackend struct {
+	mockBackend
+	plainCalls int
+}
+
+func (b *notFoundDownloadBackend) DownloadByIndex(_ context.Context, _ string, _ uint8) (io.ReadCloser, error) {
+	return nil, fmt.Errorf("download: %w", os.ErrNotExist)
+}
+
+func (b *notFoundDownloadBackend) Download(_ context.Context, _ string) (io.ReadCloser, error) {
+	b.plainCalls++
+	return nil, errors.New("must not be called")
+}
+
+type alwaysFailUploadBackend struct {
+	mockBackend
+}
+
+func (b *alwaysFailUploadBackend) UploadByIndex(_ context.Context, _ string, _ io.Reader, _ uint8) error {
+	return errors.New("primary upload failed")
+}
+
+func (b *alwaysFailUploadBackend) UploadAny(_ context.Context, _ string, _ io.Reader) (uint8, error) {
+	return 0, errors.New("fallback upload failed")
+}
+
+func TestProcessUploadJobCountsFinalFailure(t *testing.T) {
+	engine := NewEngine(&alwaysFailUploadBackend{}, true, nil)
+	engine.processUploadJob(context.Background(), uploadJob{
+		filename: "failed-batch",
+		data:     []byte("payload"),
+	})
+
+	if got := engine.uploadFailed.Load(); got != 1 {
+		t.Fatalf("uploadFailed = %d, want 1", got)
+	}
+}
+
+// TestProcessDownloadSingleBackend404HasNoFallback: a single backend cannot
+// answer differently on a second request, so a 404 must not trigger it.
+func TestProcessDownloadSingleBackend404HasNoFallback(t *testing.T) {
+	backend := &notFoundDownloadBackend{}
+	engine := NewEngine(backend, true, nil)
+	pool := NewDownloadWorkerPool(engine, 1)
+
+	pool.processDownload(context.Background(), engine.stopCh, &downloadJob{
+		filename: "r0123456789abcdef",
+	})
+
+	if backend.plainCalls != 0 {
+		t.Fatalf("single-backend 404 triggered %d fallback download(s)", backend.plainCalls)
+	}
+}
+
+// TestRetryStorageStopsOnNotFound verifies a missing file is not retried:
+// callers treat os.ErrNotExist as final and fall back to a non-indexed
+// download, so burning retries would only delay the lookup.
+func TestRetryStorageStopsOnNotFound(t *testing.T) {
+	calls := 0
+	attempts, err := retryStorage(context.Background(), make(chan struct{}), "test-404", func() error {
+		calls++
+		return fmt.Errorf("download: %w", os.ErrNotExist)
+	})
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("got %v, want os.ErrNotExist", err)
+	}
+	if attempts != 1 || calls != 1 {
+		t.Fatalf("missing file retried: attempts=%d calls=%d", attempts, calls)
 	}
 }
 
@@ -358,10 +496,11 @@ func TestPollGCSkipsInFlightFile(t *testing.T) {
 }
 
 // TestPollGCDeletesStaleUnprocessedFile verifies GC still removes files never
-// picked up (e.g. left behind by a dead peer) so storage stays bounded.
+// picked up (e.g. left behind by a dead peer) so storage stays bounded, but
+// only after the long staleFileTTL.
 func TestPollGCDeletesStaleUnprocessedFile(t *testing.T) {
 	be := &mockBackend{listFiles: []storage.FileEntry{
-		{Filename: "dead.bin", ModTime: time.Now().Add(-10 * time.Minute)},
+		{Filename: "dead.bin", ModTime: time.Now().Add(-staleFileTTL - time.Minute)},
 	}}
 	engine := NewEngine(be, false, nil)
 	engine.SetPollRate(50)
@@ -380,6 +519,40 @@ func TestPollGCDeletesStaleUnprocessedFile(t *testing.T) {
 		}
 	}
 	t.Error("stale unprocessed file (dead peer) must be GC-deleted")
+}
+
+// failingDownloadBackend keeps files in storage, like an unreachable peer.
+type failingDownloadBackend struct{ mockBackend }
+
+func (b *failingDownloadBackend) Download(context.Context, string) (io.ReadCloser, error) {
+	return nil, errors.New("storage offline")
+}
+func (b *failingDownloadBackend) DownloadByIndex(context.Context, string, uint8) (io.ReadCloser, error) {
+	return nil, errors.New("storage offline")
+}
+
+// TestPollKeepsRecentUnprocessedFile verifies a file queued while the peer is
+// offline for minutes is not garbage-collected.
+func TestPollKeepsRecentUnprocessedFile(t *testing.T) {
+	be := &failingDownloadBackend{mockBackend{listFiles: []storage.FileEntry{
+		{Filename: "waiting.bin", ModTime: time.Now().Add(-10 * time.Minute)},
+	}}}
+	engine := NewEngine(be, false, nil)
+	engine.SetPollRate(50)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	engine.Start(ctx)
+	time.Sleep(300 * time.Millisecond)
+	engine.Stop()
+
+	be.mu.Lock()
+	defer be.mu.Unlock()
+	for _, d := range be.deleted {
+		if d == "waiting.bin" {
+			t.Error("recent unprocessed file was GC-deleted (offline peer loses data)")
+		}
+	}
 }
 
 type rateLimitedOnceBackend struct {

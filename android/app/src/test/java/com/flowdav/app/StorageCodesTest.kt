@@ -1,12 +1,13 @@
 package com.flowdav.app
 
 import java.io.File
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Reads the storage self-test codes from cmd/android/bridge.go and asserts the
- * verdict mapping handles each literal; renaming on either side fails the test.
+ * Reads the storage self-test codes from cmd/android/bridge.go and asserts each
+ * maps to a specific verdict, not the generic fallback.
  */
 class StorageCodesTest {
 
@@ -32,11 +33,13 @@ class StorageCodesTest {
 
         assertTrue("no storage test codes parsed from bridge.go", codes.isNotEmpty())
 
-        val src = File("src/main/java/com/flowdav/app/TunnelVerdict.kt").readText()
+        val fallback = R.string.ct_storage_error_fmt
         codes.forEach { code ->
-            assertTrue(
-                "storage test code '$code' from bridge.go is not handled by the verdict mapping",
-                src.contains("\"$code\"")
+            val detail = TunnelVerdict.of(ConnectionTest.Kind.STORAGE, code, null).detail
+            assertNotEquals(
+                "storage test code '$code' falls back to the generic storage error",
+                fallback,
+                detail
             )
         }
     }

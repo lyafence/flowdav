@@ -134,7 +134,8 @@ $COMPOSE -f "$PROJECT_DIR/compose.yaml" down -v 2>/dev/null || true
 $COMPOSE -f "$PROJECT_DIR/compose.yaml" up -d 2>&1
 
 log_info "Waiting for services to become healthy..."
-# Parallel health checks — each waits independently with retry
+# Sequential health checks — each waits independently with retry; serialized
+# to keep the output readable.
 for svc in "webdav-multi-1|wget -q --spider http://test:test@localhost:8080/" \
            "webdav-single|wget -q --spider http://test:test@localhost:8080/" \
            "flowdav-server|curl -sf http://127.0.0.1:9190/health" \
@@ -144,13 +145,12 @@ for svc in "webdav-multi-1|wget -q --spider http://test:test@localhost:8080/" \
     name="${svc%%|*}"
     cmd="${svc#*|}"
     case "$name" in
-        webdav*) wait_for_health "$name" "$name" "$cmd" 15 2 || true &
+        webdav*) wait_for_health "$name" "$name" "$cmd" 15 2 || true
                  ;;
-        *)       wait_for_health "$name" "$name" "$cmd" 10 3 || true &
+        *)       wait_for_health "$name" "$name" "$cmd" 10 3 || true
                  ;;
     esac
 done
-wait
 echo ""
 
 # ── Phase 6: SOCKS5 Proxy Tests ────────────
@@ -267,10 +267,21 @@ for f in $FILES; do
 
     log_info "Downloading $f.bin through SOCKS5 proxy..."
     DOWNLOADED="$TMPDIR/got_$f.bin"
-    if ! curl -s --proxy socks5h://127.0.0.1:11080 \
-        -u test:test \
-        "http://webdav-single:8080/$f.bin" --max-time 60 \
-        -o "$DOWNLOADED" 2>&1; then
+    # The first request after an idle period can outlive a cold tunnel
+    # (server poll backoff), so retry like the other proxy tests do.
+    ok=0
+    for attempt in 1 2 3; do
+        if curl -s --proxy socks5h://127.0.0.1:11080 \
+            -u test:test \
+            "http://webdav-single:8080/$f.bin" --max-time 60 \
+            -o "$DOWNLOADED" 2>&1; then
+            ok=1
+            break
+        fi
+        log_info "  Retry $attempt/3..."
+        sleep 2
+    done
+    if [ "$ok" -ne 1 ]; then
         log_fail "Download $f.bin failed"; continue
     fi
 

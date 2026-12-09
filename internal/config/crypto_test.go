@@ -12,7 +12,7 @@ import (
 )
 
 func TestEncryptDecryptRoundtrip(t *testing.T) {
-	original := []byte(`{"storage_type": "webdav", "enc_key": "dGVzdC1rZXktMzItYnl0ZXMtMTIzNDU2Nzg5MDEyMzQ1Njc4OTA="}`)
+	original := []byte(`{"storage_type": "webdav", "enc_key": "dGVzdC1rZXktMzItYnl0ZXMtMTIzNDU2Nzg5MDEyMzQ1Njc4OTA="}`) // gitleaks:allow — test fixture, not a real key
 	password := "correct-horse-battery-staple"
 
 	enc, err := EncryptConfig(original, password)

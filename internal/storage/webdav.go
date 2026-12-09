@@ -161,11 +161,7 @@ func isLocalHost(host string) bool {
 	}
 	ip := net.ParseIP(host)
 	if ip == nil {
-		// Default resolver: PreferGo breaks DNS on Android (no resolv.conf,
-		// lookup must go through cgo/netd, see goosPrefersCgo in net/conf.go)
-		ctx, cancel := context.WithTimeout(context.Background(), dnsTimeout)
-		defer cancel()
-		addrs, err := net.DefaultResolver.LookupHost(ctx, host)
+		addrs, err := lookupHost(host)
 		if err != nil {
 			return false
 		}
@@ -232,7 +228,7 @@ type WebDAVBackend struct {
 	basePath   string
 }
 
-func NewWebDAVBackend(login, token, basePath, url, tlsFingerprint string) (*WebDAVBackend, error) {
+func NewWebDAVBackend(ctx context.Context, login, token, basePath, url, tlsFingerprint string) (*WebDAVBackend, error) {
 	if url == "" {
 		return nil, fmt.Errorf("WebDAV URL is required")
 	}
@@ -290,8 +286,7 @@ func NewWebDAVBackend(login, token, basePath, url, tlsFingerprint string) (*WebD
 		basePath:   basePath,
 	}
 
-	// Test connection and create directories
-	ctx := context.Background()
+	// Test connection and create directories.
 	if err := backend.Login(ctx); err != nil {
 		return nil, fmt.Errorf("WebDAV login failed: %w", err)
 	}
@@ -299,8 +294,16 @@ func NewWebDAVBackend(login, token, basePath, url, tlsFingerprint string) (*WebD
 	return backend, nil
 }
 
-// dnsTimeout limits DNS lookup time to prevent SSRF via DNS rebinding
+// dnsTimeout limits DNS lookup time to prevent SSRF via DNS rebinding.
 const dnsTimeout = 2 * time.Second
+
+// lookupHost resolves through the platform resolver: PreferGo breaks DNS on
+// Android, which has no resolv.conf and must resolve via cgo/netd.
+func lookupHost(host string) ([]string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), dnsTimeout)
+	defer cancel()
+	return net.DefaultResolver.LookupHost(ctx, host)
+}
 
 func isLocalURL(rawURL string) bool {
 	u, err := url.Parse(rawURL)
@@ -319,12 +322,7 @@ func validateNotPrivateURL(rawURL string) error {
 	host := u.Hostname()
 	ip := net.ParseIP(host)
 	if ip == nil {
-		// Default resolver: PreferGo breaks DNS on Android (no resolv.conf,
-		// lookup must go through cgo/netd, see goosPrefersCgo in net/conf.go)
-		ctx, cancel := context.WithTimeout(context.Background(), dnsTimeout)
-		defer cancel()
-
-		addrs, err := net.DefaultResolver.LookupHost(ctx, host)
+		addrs, err := lookupHost(host)
 		if err != nil {
 			return fmt.Errorf("cannot resolve host: %s", host)
 		}
@@ -384,7 +382,7 @@ func (w *WebDAVBackend) fullPath(name string) (string, error) {
 	return path.Join(w.basePath, name), nil
 }
 
-// withContext runs a legacy (context-less) gowebdav operation and lets the
+// withContext runs a context-less gowebdav operation and lets the
 // caller stop waiting when ctx is canceled. The background call remains bounded
 // by the HTTP client timeout; its result is discarded if ctx wins.
 func withContext[T any](ctx context.Context, fn func() (T, error)) (T, error) {
@@ -571,6 +569,10 @@ func (w *WebDAVBackend) Download(ctx context.Context, filename string) (io.ReadC
 		code == http.StatusUnauthorized || code == http.StatusForbidden {
 		resp.Body.Close()
 		return nil, &HTTPError{Code: code, Err: fmt.Errorf("HTTP %d", code)}
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		resp.Body.Close()
+		return nil, fmt.Errorf("download %s: %w", filename, os.ErrNotExist)
 	}
 	if resp.StatusCode != http.StatusOK {
 		resp.Body.Close()
